@@ -14,15 +14,29 @@ VOICED_PERIODICITY = 0.5
 MIN_VOICED_FRAMES = 10  # at 10 ms: need >= 0.1 s of voiced pitch
 
 
+def drop_short_runs(mask: np.ndarray, min_run: int) -> np.ndarray:
+    """Set to False every run of True shorter than min_run frames."""
+    if min_run <= 1 or not mask.any():
+        return mask
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    out = mask.copy()
+    for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        if b - a < min_run:
+            out[a:b] = False
+    return out
+
+
 def query_contour(f0: np.ndarray, per: np.ndarray, hop_sec: float = 0.01,
-                  thr: float = VOICED_PERIODICITY, frame: float = FRAME) -> np.ndarray:
+                  thr: float = VOICED_PERIODICITY, frame: float = FRAME,
+                  min_run: int = 0) -> np.ndarray:
     """CREPE output -> relative contour in semitones (median-centred).
 
-    Steps: voiced = periodicity>thr and f0>0; trim leading/trailing unvoiced;
+    Steps: voiced = periodicity>thr and f0>0 (voiced runs shorter than min_run
+    frames are dropped when min_run>0); trim leading/trailing unvoiced;
     fill internal gaps by holding the last voiced pitch; median-filter 5 frames
     to kill octave/glitch spikes; average to `frame` seconds; subtract median.
     """
-    voiced = (per > thr) & (f0 > 0)
+    voiced = drop_short_runs((per > thr) & (f0 > 0), min_run)
     idx = np.flatnonzero(voiced)
     if len(idx) < MIN_VOICED_FRAMES:
         return np.zeros(0, dtype=np.float32)

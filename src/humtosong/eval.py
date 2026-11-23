@@ -45,38 +45,65 @@ def format_results(m: dict[str, float]) -> str:
     return f"n={int(m['n'])}: {tops}, mrr={m['mrr']:.3f}"
 
 
-def bootstrap_by_group(
-    rankings: Sequence[Sequence[Hashable]],
-    truths: Sequence[Hashable],
-    groups: Sequence[Hashable] | None = None,
-    n_boot: int = 2000,
-    seed: int = 0,
-    alpha: float = 0.05,
-) -> dict[str, tuple[float, float]]:
-    """Percentile CI for each metric, resampling *groups* (default: the truth song)
-    with replacement and keeping all of a group's queries together.
+def metrics_from_ranks(ranks: Sequence[int | None], ks: Sequence[int] = KS) -> dict[str, float]:
+    """Same output as evaluate(), from precomputed 1-based ranks (None = absent)."""
+    n = len(ranks)
+    out: dict[str, float] = {f"top{k}": sum(r is not None and r <= k for r in ranks) / n for k in ks}
+    out["mrr"] = sum(1 / r for r in ranks if r is not None) / n
+    out["n"] = n
+    return out
 
-    Queries of one song are not independent (same melody, same 10 people), so the
-    unit of resampling is the song, not the query.
-    """
+
+def _group_stats(ranks, groups):
+    """Per-group sufficient statistics [n, hits@k..., sum 1/rank], groups in sorted order."""
     import numpy as np
 
+    by: dict = {}
+    for g, r in zip(groups, ranks):
+        by.setdefault(g, []).append(r)
+    keys = sorted(by, key=str)
+    stats = np.array([
+        [len(by[k])] + [sum(r is not None and r <= kk for r in by[k]) for kk in KS]
+        + [sum(1 / r for r in by[k] if r is not None)]
+        for k in keys
+    ], dtype=float)
+    return keys, stats
+
+
+METRIC_NAMES = [f"top{k}" for k in KS] + ["mrr"]
+
+
+def bootstrap_ranks(ranks, groups, n_boot=2000, seed=0, alpha=0.05) -> dict[str, tuple[float, float]]:
+    """Percentile CI for each metric, resampling *groups* (songs) with replacement,
+    keeping all of a group's queries together (queries of one song are not independent)."""
+    import numpy as np
+
+    _, stats = _group_stats(ranks, groups)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(stats), size=(n_boot, len(stats)))
+    tot = stats[idx].sum(axis=1)
+    vals = tot[:, 1:] / tot[:, :1]
+    lo, hi = np.quantile(vals, [alpha / 2, 1 - alpha / 2], axis=0)
+    return {n: (float(a), float(b)) for n, a, b in zip(METRIC_NAMES, lo, hi)}
+
+
+def bootstrap_paired(ranks_a, ranks_b, groups, n_boot=2000, seed=0, alpha=0.05):
+    """(point, lo, hi) of metric(A) - metric(B) on the SAME queries, resampling groups jointly."""
+    import numpy as np
+
+    _, sa = _group_stats(ranks_a, groups)
+    _, sb = _group_stats(ranks_b, groups)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(sa), size=(n_boot, len(sa)))
+    ta, tb = sa[idx].sum(axis=1), sb[idx].sum(axis=1)
+    d = ta[:, 1:] / ta[:, :1] - tb[:, 1:] / tb[:, :1]
+    lo, hi = np.quantile(d, [alpha / 2, 1 - alpha / 2], axis=0)
+    point = sa[:, 1:].sum(0) / sa[:, 0].sum() - sb[:, 1:].sum(0) / sb[:, 0].sum()
+    return {n: (float(p), float(a), float(b)) for n, p, a, b in zip(METRIC_NAMES, point, lo, hi)}
+
+
+def bootstrap_by_group(rankings, truths, groups=None, n_boot=2000, seed=0, alpha=0.05):
+    """Like bootstrap_ranks but from ranked lists (default group: the truth song)."""
     groups = list(truths) if groups is None else list(groups)
     ranks = [rank_of(r, t) for r, t in zip(rankings, truths)]
-    by_group: dict = {}
-    for g, r in zip(groups, ranks):
-        by_group.setdefault(g, []).append(r)
-    keys = list(by_group)
-    # per-group sufficient statistics: n, hits@k, sum of reciprocal ranks
-    stats = np.array([
-        [len(v)] + [sum(r is not None and r <= k for r in v) for k in KS]
-        + [sum(1 / r for r in v if r is not None)]
-        for v in by_group.values()
-    ], dtype=float)
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(keys), size=(n_boot, len(keys)))
-    tot = stats[idx].sum(axis=1)  # (n_boot, 5)
-    vals = tot[:, 1:] / tot[:, :1]
-    names = [f"top{k}" for k in KS] + ["mrr"]
-    lo, hi = np.quantile(vals, [alpha / 2, 1 - alpha / 2], axis=0)
-    return {n: (float(a), float(b)) for n, a, b in zip(names, lo, hi)}
+    return bootstrap_ranks(ranks, groups, n_boot, seed, alpha)

@@ -31,3 +31,41 @@ def dtw_to_all(q, refs_flat, offsets):
     for i in prange(k):
         out[i] = dtw_cost(q, refs_flat[offsets[i]:offsets[i + 1]])
     return out
+
+
+@njit(cache=True, fastmath=True)
+def subseq_cost(a, b):
+    """Subsequence DTW: all of query a must be matched to ANY contiguous part of
+    reference b (open begin and end on b). Same steps and local cost as dtw_cost.
+    Cost is divided by len(a), the only length that is fixed across references."""
+    n, m = len(a), len(b)
+    prev = np.zeros(m + 1)
+    cur = np.full(m + 1, np.inf)
+    for i in range(1, n + 1):
+        cur[0] = np.inf
+        ai = a[i - 1]
+        for j in range(1, m + 1):
+            cur[j] = abs(ai - b[j - 1]) + min(prev[j], prev[j - 1], cur[j - 1])
+        prev, cur = cur, prev
+    best = np.inf
+    for j in range(1, m + 1):
+        if prev[j] < best:
+            best = prev[j]
+    return best / n
+
+
+@njit(parallel=True, cache=True)
+def match_all(q, refs_flat, offsets, shifts, subseq):
+    """Per-reference cost = min over key shifts (semitones added to q) of the DTW cost.
+    subseq=False: full-sequence DTW; True: subsequence DTW. shifts=[0.] means no search."""
+    k = len(offsets) - 1
+    out = np.empty(k)
+    for i in prange(k):
+        ref = refs_flat[offsets[i]:offsets[i + 1]]
+        best = np.inf
+        for s in shifts:
+            c = subseq_cost(q + s, ref) if subseq else dtw_cost(q + s, ref)
+            if c < best:
+                best = c
+        out[i] = best
+    return out

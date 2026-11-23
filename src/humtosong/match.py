@@ -1,20 +1,26 @@
-"""Baseline matcher: CREPE contour -> DTW vs the reference MIDI contours.
+"""Matcher: CREPE contour -> DTW (or subsequence DTW) vs reference MIDI contours.
 
-Usage:  python -m humtosong.match VALID [--model full] [--limit N]
-Writes data/results/<split>_<model>.json (per-query ranking) and prints metrics.
+Core API: rank_queries(...) -> one row per query with the truth's rank at song level
+(raw, ties by song order) and at class level (identical reference melodies merged).
+CLI:  python -m humtosong.match VALID [--fix1] [--fix2] [--subseq] [--crop 8]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-import time
 
 import numpy as np
 
 from . import contour, eval as ev, pitch
+from .dtw import match_all
 from .paths import DATA
 from .reference import parse_id
+
+# the two proposed fixes (RESULTS.md 2026-11-23 error analysis); no other knobs
+FIX1 = dict(thr=0.7, min_run=10)  # stricter voicing + drop voiced runs < 100 ms
+FIX2 = dict(shifts=tuple(float(s) for s in range(-4, 5)))  # key-offset search, +-4 semitones
+BASE = dict(thr=contour.VOICED_PERIODICITY, min_run=0, shifts=(0.0,))
 
 
 def load_references():
@@ -25,61 +31,102 @@ def load_references():
     return songs, np.concatenate(conts).astype(np.float64), offsets, conts
 
 
-def main(argv: list[str] | None = None) -> int:
-    from .dtw import dtw_to_all
+def ref_classes(songs, conts) -> list[int]:
+    """Class id per song: songs whose contours are exactly equal (rounded to 1e-3
+    semitone) share a class, so indistinguishable references are one answer."""
+    ids: dict = {}
+    return [ids.setdefault((len(c), np.round(c, 3).tobytes()), len(ids)) for c in conts]
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("split", choices=["VALID", "TEST"])
-    ap.add_argument("--model", default="full")
-    ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--thr", type=float, default=contour.VOICED_PERIODICITY)
-    ap.add_argument("--tag", default="baseline")
-    args = ap.parse_args(argv)
 
-    songs, flat, offsets, conts = load_references()
-    lens = np.array([len(c) for c in conts]) * contour.FRAME
-    print(f"{len(songs)} reference songs; contour length {lens.min():.1f}-{lens.max():.1f} s "
-          f"(median {np.median(lens):.1f})")
-    stems = pitch.split_stems(args.split)[: args.limit]
-    dtw_to_all(np.zeros(5), flat, offsets)  # JIT warm-up
+def crop_window(f0, per, length_s, u):
+    """Window of length_s inside the voiced span (periodicity > 0.5), start chosen by
+    u in [0,1). Spans not longer than the window are returned whole (second value False)."""
+    v = np.flatnonzero((per > 0.5) & (f0 > 0))
+    if len(v) == 0:
+        return f0, per, False
+    lo, hi, L = v[0], v[-1] + 1, int(round(length_s / 0.01))
+    if hi - lo <= L:
+        return f0[lo:hi], per[lo:hi], False
+    s = lo + int(u * (hi - lo - L + 1))
+    return f0[s:s + L], per[s:s + L], True
 
-    rows, empty, t_dtw = [], 0, []
-    for s in stems:
-        f0, per = pitch.load_pitch(s, args.model)
-        q = contour.query_contour(f0, per, thr=args.thr).astype(np.float64)
-        truth = parse_id(s).song
+
+def rank_queries(stems, refs, *, model="tiny", thr=0.5, min_run=0, shifts=(0.0,),
+                 subseq=False, crop=None, seed=0):
+    songs, flat, offsets, conts = refs
+    cls = np.array(ref_classes(songs, conts))
+    sidx = {s: i for i, s in enumerate(songs)}
+    shifts = np.asarray(shifts, dtype=np.float64)
+    rng = np.random.default_rng(seed * 1000 + int(crop or 0))
+    rows = []
+    for stem in stems:
+        f0, per = pitch.load_pitch(stem, model)
+        u = rng.random()  # always drawn, so windows are identical across configs
+        cropped = False
+        if crop:
+            f0, per, cropped = crop_window(f0, per, crop, u)
+        q = contour.query_contour(f0, per, thr=thr, min_run=min_run).astype(np.float64)
+        truth = parse_id(stem).song
+        t = sidx[truth]
+        row = {"stem": stem, "truth": truth, "truth_class": int(cls[t]), "cropped": cropped,
+               "qlen_s": len(q) * contour.FRAME}
         if len(q) == 0:
-            empty += 1
-            rows.append({"stem": s, "truth": truth, "ranking": []})
-            continue
-        t0 = time.perf_counter()
-        cost = dtw_to_all(q, flat, offsets)
-        t_dtw.append(time.perf_counter() - t0)
-        order = np.argsort(cost, kind="stable")
-        rows.append({"stem": s, "truth": truth, "ranking": [songs[i] for i in order],
-                     "best_cost": float(cost[order[0]]), "truth_cost": float(cost[songs.index(truth)])})
-    out = DATA / "results"
-    out.mkdir(exist_ok=True)
-    (out / f"{args.split}_{args.model}_{args.tag}.json").write_text(json.dumps(rows))
+            row.update(rank_song=None, rank_class=None, top1=None, top1_class=None)
+        else:
+            cost = match_all(q, flat, offsets, shifts, subseq)
+            ct = cost[t]
+            # song level: stable order, ties go to the earlier song (as the original eval did)
+            row["rank_song"] = int((cost < ct).sum() + (cost[:t] == ct).sum()) + 1
+            ccost: dict = {}
+            for c, v in zip(cls, cost):
+                ccost[c] = min(ccost.get(c, np.inf), v)
+            row["rank_class"] = int(1 + sum(v < ccost[cls[t]] for v in ccost.values()))
+            top = int(np.argmin(cost))
+            row["top1"], row["top1_class"] = songs[top], int(cls[top])
+            row["truth_cost"] = float(ct)
+        rows.append(row)
+    return rows
 
-    truths = [r["truth"] for r in rows]
-    rankings = [r["ranking"] for r in rows]
-    m = ev.evaluate(rankings, truths)
-    ci = ev.bootstrap_by_group(rankings, truths)
-    print(f"{args.split} {ev.format_results(m)}  (empty contours: {empty})")
-    for k, (lo, hi) in ci.items():
-        print(f"  {k}: {m[k]:.3f}  95% CI over songs [{lo:.3f}, {hi:.3f}]")
-    n_songs = len(set(truths))
-    print(f"  songs: {n_songs}; DTW {np.mean(t_dtw):.2f} s/query vs {len(songs)} refs")
 
-    # Error analysis: is the wrong top-1 the sibling segment of the same music ID?
-    wrong = [r for r in rows if r["ranking"] and r["ranking"][0] != r["truth"]]
-    sib = sum(r["ranking"][0].split("_")[0] == r["truth"].split("_")[0] for r in wrong)
-    music_ok = sum(bool(r["ranking"]) and r["ranking"][0].split("_")[0] == r["truth"].split("_")[0]
-                   for r in rows)
-    print(f"  top-1 errors: {len(wrong)}; of those, other segment of same music ID: {sib} "
-          f"({sib / max(len(wrong), 1):.1%}); chance would be {1/(len(songs)-1):.2%}")
-    print(f"  music-level Top-1 (either segment counts): {music_ok / len(rows):.3f}")
+def summarize(rows, key="rank_class"):
+    ranks = [r[key] for r in rows]
+    groups = [r["truth_class"] if key == "rank_class" else r["truth"] for r in rows]
+    return ev.metrics_from_ranks(ranks), ev.bootstrap_ranks(ranks, groups), ranks, groups
+
+
+def fmt(m, ci):
+    return " | ".join(f"{k} {m[k]:.3f} [{ci[k][0]:.3f}, {ci[k][1]:.3f}]"
+                      for k in ("top1", "top5", "top10", "mrr"))
+
+
+def sibling_stats(rows):
+    wrong = [r for r in rows if r["rank_class"] and r["rank_class"] > 1]
+    sib = sum(r["top1"].split("_")[0] == r["truth"].split("_")[0] for r in wrong)
+    return len(wrong), sib
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("split", choices=["VALID"])  # TEST intentionally not selectable here
+    ap.add_argument("--model", default="tiny")
+    ap.add_argument("--fix1", action="store_true")
+    ap.add_argument("--fix2", action="store_true")
+    ap.add_argument("--subseq", action="store_true")
+    ap.add_argument("--crop", type=float, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args(argv)
+    cfg = dict(BASE)
+    if a.fix1:
+        cfg.update(FIX1)
+    if a.fix2:
+        cfg["shifts"] = FIX2["shifts"]
+    rows = rank_queries(pitch.split_stems(a.split), load_references(), model=a.model,
+                        subseq=a.subseq, crop=a.crop, seed=a.seed, **cfg)
+    for key in ("rank_song", "rank_class"):
+        m, ci, _, _ = summarize(rows, key)
+        print(f"{key:10s} n={m['n']}: {fmt(m, ci)}")
+    n_wrong, sib = sibling_stats(rows)
+    print(f"class-level top-1 errors {n_wrong}; other segment of same music ID: {sib}")
     return 0
 
 

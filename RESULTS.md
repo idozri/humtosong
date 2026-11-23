@@ -89,3 +89,53 @@ Code: `python -m humtosong.errors` + `scripts/err_extra_*.py`. Plot (gitignored)
 1. Stricter, cleaner voicing: threshold 0.7, plus drop voiced runs shorter than ~100 ms before gap filling. Upper bound +51/765 = +6.7 pt Top-1; risk: it changes every query's contour, so net gain may be much lower.
 2. Key-offset search: take the minimum DTW cost over shifts of -4..+4 semitones (10x DTW time, ~0.1 s/query). Upper bound +47/765 = +6.1 pt; targets M02/M03. Risk: also lowers wrong refs' cost.
 - Not proposed: a length gate (query length within ~0.8-1.25x of reference). It would probably help most on this benchmark but only because every HumTrans query hums the full segment; the live demo (5-15 s of an arbitrary part) needs subsequence matching, so a gate would inflate the benchmark and not carry to the demo.
+
+## 2026-11-23 VALID: evaluation fix, the two proposed fixes, demo-style crops (TEST untouched)
+Code: `python -m humtosong.experiments fixes|crops`, `match.py` (rank_queries), `dtw.py` (subseq_cost, match_all), `contour.py` (min_run). Raw per-query ranks in `data/results/VALID_*.json` (gitignored). All CIs: 95% percentile bootstrap resampling songs, 2,000 draws; "paired" CIs resample the same songs for both systems.
+CREPE-tiny, VALID 765 queries, 1,000-song database, unless stated.
+
+### 1. Evaluation fix (not a model change): merge identical reference melodies
+- Rule: references whose 50 ms contours are exactly equal (rounded to 0.001 semitone) are one answer. 7 groups of 2 (music 0016, 0028 [segments 2 and 4], 0101, 0128 [segments 1 and 3], 0133, 0291, 0301). Only 0291 occurs in VALID (31 queries). 0072 has DTW cost 0 between its segments but unequal contours (time-stretched copy), so it is NOT merged. Groups are also the bootstrap unit now (49 VALID classes instead of 50 songs).
+- Before (song-level, ties to earlier song): Top-1 0.817 [0.762, 0.866], Top-5 0.876, Top-10 0.893, MRR 0.847. Reproduces the earlier run exactly.
+- After (merged): **Top-1 0.829 [0.785, 0.871]**, Top-5 0.877 [0.838, 0.913], Top-10 0.893 [0.857, 0.926], MRR 0.853 [0.813, 0.890]. Top-1 errors 140 -> 131; errors whose winner is the other segment of the same music ID 10 -> 1. **This +1.2 pt is a measurement correction, not a model improvement.** All numbers below use the merged evaluation.
+
+### 2. The two proposed fixes on the full query (full-sequence DTW)
+Fix 1 = periodicity threshold 0.7 and drop voiced runs < 100 ms (bundled, as proposed; the harm cannot be attributed to either part). Fix 2 = min DTW cost over key shifts -4..+4 semitones (1 semitone steps).
+| Config | Top-1 | Top-5 | Top-10 | MRR | ms/query |
+|---|---|---|---|---|---|
+| base | 0.829 [0.785, 0.871] | 0.877 [0.838, 0.913] | 0.893 [0.857, 0.926] | 0.853 [0.813, 0.890] | 10 |
+| fix1 | 0.771 [0.708, 0.830] | 0.842 [0.795, 0.883] | 0.854 [0.814, 0.890] | 0.802 [0.749, 0.852] | 10 |
+| fix2 | **0.865 [0.820, 0.907]** | 0.906 [0.869, 0.939] | 0.919 [0.886, 0.949] | 0.885 [0.847, 0.921] | 63 |
+| fix1+fix2 | 0.855 [0.814, 0.893] | 0.916 [0.890, 0.941] | 0.936 [0.915, 0.955] | 0.884 [0.853, 0.913] | 63 |
+
+Paired vs base, and what each fix breaks (634 queries were correct, 131 wrong):
+| Config | broke (of 634 correct) | fixed (of 131 wrong) | net | dTop-1 [95% CI] | dTop-5 | dMRR |
+|---|---|---|---|---|---|---|
+| fix1 | **97** | 53 | -44 | -0.058 [-0.117, +0.003] | -0.035 [-0.079, +0.011] | -0.050 [-0.100, 0.000] |
+| fix2 | 10 | 38 | +28 | **+0.037 [+0.013, +0.061]** | +0.029 [+0.012, +0.047] | +0.033 [+0.015, +0.052] |
+| both | 63 | 83 | +20 | +0.026 [-0.021, +0.075] | +0.039 [+0.001, +0.079] | +0.031 [-0.008, +0.072] |
+- **Fix 1 did not help: it made Top-1 worse (-5.8 pt, CI touches 0) and broke 97 correct queries.** The rescue upper bound (51 rescued) ignored this damage, as warned: the stricter threshold changes every contour. Not adopted.
+- **Fix 2 helps and is cheap in damage (10 broken)**: +3.7 pt Top-1, CI excludes 0, at 6x DTW time (63 ms/query). Adopted. Its realised gain (+28 net, +38 fixed) is below the 47-query upper bound.
+- Combining them is no better than fix 2 alone on Top-1 (0.855 vs 0.865) but best on Top-5/10 (0.916/0.936); Top-1 CI for the delta includes 0. Not adopted (VALID-selected: fix2 chosen on best Top-1; with 49 classes the 1 pt difference between fix2 and both is noise).
+- Per-person Top-1 base -> fix2: M03 0.53 -> 0.63, M02 0.65 -> 0.72, M01 .84 -> .86, F01 .87 -> .91, F02 .83 -> .87, F05 .95 -> 1.00, M05 .92 -> .97, others unchanged. The two hardest singers are still the weakest.
+
+### 3. Demo-realistic crops: random 5/8/12 s window of each VALID query, subsequence DTW vs full-sequence DTW
+Config: base voicing + fix 2 (key search). The window is drawn inside the voiced span (periodicity > 0.5); spans not longer than the window are used whole, so "cropped" counts are below 765 for long windows: 12 s -> 389/765 truly cropped, 8 s -> 706, 5 s -> 765. Mean query length 10.8 / 7.9 / 4.9 s. 3 random windows per query (seeds 0-2), identical across matchers. Subsequence DTW: open begin and end on the reference, cost / len(query); full query matched with the same steps as before.
+| Matcher | Input | Top-1 (mean of 3 seeds; range) | Top-5 | Top-10 | MRR |
+|---|---|---|---|---|---|
+| full-seq DTW | full query | 0.865 [0.820, 0.907] | 0.906 | 0.919 | 0.885 |
+| subseq DTW | full query | 0.837 [0.783, 0.883] | 0.882 | 0.897 | 0.858 |
+| subseq DTW | 12 s | 0.850 (0.850-0.851) [0.809, 0.886] | 0.886 | 0.900 | 0.867 |
+| subseq DTW | 8 s | 0.827 (0.821-0.833) [0.780, 0.859] | 0.879 | 0.892 | 0.852 |
+| subseq DTW | 5 s | **0.669** (0.664-0.672) [0.604, 0.734] | 0.773 | 0.812 | 0.718 |
+| full-seq DTW | 12 s | 0.585 (0.576-0.595) [0.478, 0.686] | 0.658 | 0.678 | 0.621 |
+| full-seq DTW | 8 s | 0.230 (0.220-0.241) [0.157, 0.332] | 0.319 | 0.348 | 0.276 |
+| full-seq DTW | 5 s | 0.013 (0.010-0.014) [0.000, 0.035] | 0.034 | 0.044 | 0.028 |
+(CIs in brackets are for seed 0 only; spread across windows is small compared with the CI over songs.)
+
+Paired comparisons (seed 0): subseq vs full-seq DTW on the full query: dTop-1 -0.029 [-0.060, 0.000], dMRR -0.028 [-0.054, -0.006] (the price of open ends). Subseq crop vs full-seq full query: 12 s -0.016 [-0.054, +0.020], 8 s -0.044 [-0.091, +0.005], **5 s -0.193 [-0.276, -0.118]**. Subseq crop vs subseq full query: 12 s +0.013 [-0.026, +0.054], 8 s -0.016 [-0.060, +0.034], 5 s -0.165 [-0.240, -0.091].
+- Subsequence DTW is what makes crops usable: at 8 s full-sequence DTW collapses to 0.23 and at 5 s to chance-level 0.01, subsequence keeps 0.83 and 0.67.
+- 8-12 s windows are statistically indistinguishable from the full query under the same matcher. 12 s looking marginally above the full query is noise (on the 389 truly cropped queries: 0.815 cropped vs 0.789 uncropped, not significant).
+- **5 s is the cliff: -17 pt vs the same matcher on the full query, CI excludes 0.** PLAN.md experiment 3 (query length) now has its first numbers; 5 s hums are the weak point for the demo.
+- Caveats: crops are cut from queries that hum a whole reference segment, from the same 10 people; only ±4 semitone key shifts cover the offset between the crop's median and the reference's whole-song median (no extra search added, per the instruction); the matcher/config was chosen on VALID (4 configs compared), so these VALID numbers are slightly optimistic for TEST.
+- Not looked at: why 5 s fails (too few notes to disambiguate vs wrong key offset vs repeated motifs); per-person results for crops; reference database size effect.
