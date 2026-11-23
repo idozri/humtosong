@@ -68,7 +68,7 @@ def _extract(archive: Path, out: Path) -> None:
     raise RuntimeError(f"no tool able to extract {archive.name} (need 7z, bsdtar or unrar)")
 
 
-def download_humtrans(with_wav: bool = True) -> str:
+def download_humtrans(with_wav: bool = True, wav_zip: Path | None = None) -> str:
     from huggingface_hub import hf_hub_download
 
     HUMTRANS.mkdir(parents=True, exist_ok=True)
@@ -79,6 +79,11 @@ def download_humtrans(with_wav: bool = True) -> str:
     get("README.md")
     shutil.copy(get("train_valid_test_keys.json"), HUMTRANS / "train_valid_test_keys.json")
     _extract(get("all_midi.zip"), HUMTRANS / "midi")
+    if wav_zip is not None:  # zip downloaded elsewhere and copied over
+        if not wav_zip.is_file():
+            raise FileNotFoundError(wav_zip)
+        _extract(wav_zip, HUMTRANS / "wav")
+        return f"ok (midi + wav from local zip {wav_zip.name})"
     if with_wav:
         _extract(get("all_wav.zip"), HUMTRANS / "wav")
         return "ok (midi + wav)"
@@ -104,12 +109,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("which", nargs="?", default="all", choices=["humtrans", "mirqbsh", "all"])
     ap.add_argument("--no-wav", action="store_true", help="HumTrans: skip the 14.7 GB wav zip")
+    ap.add_argument("--wav-zip", type=Path, help="HumTrans: use this local all_wav.zip instead of downloading")
     ap.add_argument("--mirqbsh-url", help="override MIR-QBSH archive URL")
     args = ap.parse_args(argv)
 
     jobs = {}
     if args.which in ("humtrans", "all"):
-        jobs["humtrans"] = lambda: download_humtrans(not args.no_wav)
+        jobs["humtrans"] = lambda: download_humtrans(not args.no_wav, args.wav_zip)
     if args.which in ("mirqbsh", "all"):
         jobs["mirqbsh"] = lambda: download_mirqbsh(args.mirqbsh_url)
 
