@@ -36,7 +36,7 @@
 ## 2026-11-23 Baseline v0: CREPE-tiny -> relative contour -> DTW, VALID split
 **Pitch extraction** (`python -m humtosong.pitch VALID TEST --model tiny`; torchcrepe, CPU, 16 cores, 10 ms hop, viterbi; raw f0 + periodicity cached in `data/pitch/tiny/`, reruns free; TRAIN deliberately not extractable)
 - **CREPE-tiny: ~0.3 s for a 5 s clip (~0.06x real time).** CREPE-full: ~6.6 s for the same 5 s clip (1.35x real time; 15-25 s/file on 12 s VALID clips, first file 52 s with warm-up). Full over VALID+TEST would take ~7 h, so **the baseline uses tiny**. Full-vs-tiny accuracy is NOT measured yet (5 VALID files extracted with full, nothing else).
-- Wall time was ~1 s/file end to end (wav read + resample + CREPE + write), dominated by I/O, not the model.
+- Measured on the full runs (CREPE only, excluding wav read): VALID 765 files 1.03 s/file (median 0.95), TEST 769 files 1.05 s/file (median 0.99), mean audio 14.1-14.3 s, real-time factor 0.07x. All 1,534 files cached. (An earlier note here blaming I/O was wrong.)
 
 **Method** (`contour.py`, `dtw.py`, `match.py`)
 - Query: voiced = periodicity > 0.5; trim leading/trailing unvoiced; hold last pitch through internal gaps; 5-frame median filter; average to 50 ms; subtract median (key- and octave-independent).
