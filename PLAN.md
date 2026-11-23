@@ -29,8 +29,8 @@ The baseline needs no audio downloads: HumTrans and MIR-QBSH ship with MIDI, so 
 
 | Source | What it gives | Role |
 | --- | --- | --- |
-| [HumTrans](https://huggingface.co/datasets/dadinghh2/HumTrans) | Humming wav with matching MIDI, official splits, CC-BY-NC-4.0 | Main evaluation and reference MIDI |
-| MIR-QBSH | 4,431 queries of 48 MIDI songs, 8 s, 8 kHz | Baseline benchmark |
+| [HumTrans](https://huggingface.co/datasets/dadinghh2/HumTrans) | Humming wav with matching MIDI, official splits, CC-BY-NC-4.0 | **Primary benchmark** (evaluation and reference MIDI) |
+| MIR-QBSH | 4,431 queries of 48 MIDI songs, 8 s, 8 kHz | **Dropped (23 Nov): original download links return 404, no mirror found.** Revisit only if a mirror turns up |
 | MTG-QBH | 118 sung queries, 17 subjects, laptop microphone; reference collection not included | Realistic-microphone evaluation |
 | [CHAD hummings](https://huggingface.co/datasets/amanteur/CHAD_hummings) | 5,314 wav files, 693 fragment groups, 311 songs | Optional neural training |
 | Own recordings | 30 hummed queries from me, plus a few other voices | Held-out test on unseen speakers |
@@ -45,7 +45,7 @@ The live demo uses a separate database of 50 to 100 well-known songs in MIDI. Th
 
 **Experiments**
 
-1. Baseline accuracy on the HumTrans test split and on MIR-QBSH.
+1. Baseline accuracy on the HumTrans test split (primary benchmark; MIR-QBSH is unavailable).
 2. Laptop-microphone queries (MTG-QBH).
 3. Query length: 5, 10 and 15 seconds.
 4. Reference database size, growing step by step.
@@ -69,7 +69,7 @@ Everything is ready by 6 Dec, with 7 Dec as buffer, because the presentation may
 
 **Week 1: baseline**
 
-- [ ] Mon 23 – Tue 24 Nov: notebook set up, HumTrans and MIR-QBSH downloaded and loading, evaluation script skeleton
+- [ ] Mon 23 – Tue 24 Nov: project set up, HumTrans downloaded and loading (MIR-QBSH unavailable, dropped), evaluation metrics module (`eval.py`, done with unit tests)
 - [ ] Wed 25 – Thu 26 Nov: pitch extraction and relative contour on the query sets
 - [ ] Fri 27 – Sat 28 Nov: rest or light buffer
 - [ ] Sun 29 Nov: dynamic time warping against the MIDI reference, first Top-1/5/10 numbers
@@ -86,7 +86,7 @@ Everything is ready by 6 Dec, with 7 Dec as buffer, because the presentation may
 
 ## 8. Risks and fallbacks
 
-- **A dataset is not downloadable.** Find out on day one; switch to another dataset from the table.
+- **A dataset is not downloadable.** *Happened:* MIR-QBSH is gone (23 Nov), so HumTrans is the only large benchmark. Consequence: results rest on one dataset, and the 48-song MIR-QBSH comparison is lost. MTG-QBH (Zenodo, downloadable) remains for the laptop-microphone test.
 - **Demo songs: MIDI source or license unclear.** Fallback: restrict the demo to songs available in the datasets, or use MIDI I can obtain legally.
 - **Neural stage does not fit.** The baseline plus its analysis is a complete result; the neural model becomes future work.
 - **Evaluation only on my own voice is weak.** Record a few other speakers and report unseen voices separately.
