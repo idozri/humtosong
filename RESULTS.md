@@ -55,3 +55,37 @@
 **Error analysis:** 140 Top-1 errors. In 10 of them (7.1%) the wrong answer is the other segment of the same music ID (chance for that would be 0.1%, so it is ~70x over-represented but not the main failure mode). Counting either segment as correct, Top-1 = 0.830 (+1.3 pt).
 - Caveat: the reference MIDI of a query's song is derived from the same dataset labels (one canonical file per song, possibly from a different person than the query). This is the standard HumTrans setup but is easier than an external reference collection.
 - Not yet looked at: which songs/people fail, query length effect, whether the 18% failures are octave/voicing errors or tempo. TEST has not been scored (kept untouched until the method is frozen).
+
+## 2026-11-23 VALID error analysis of the baseline (diagnostic only, nothing implemented, TEST untouched)
+Code: `python -m humtosong.errors` + `scripts/err_extra_*.py`. Plot (gitignored): `data/results/plots/valid_failure_examples.png`. "Rescue" = failures that reach rank 1 when ONE change is applied to the failures only. It is an **upper bound**: damage to the 625 correct queries is NOT measured.
+
+**Failures: 140/765 (18.3%).** Truth rank: 2 -> 29, 3-5 -> 16, 6-10 -> 13, 11-100 -> 44, >100 -> 38. So ~60% are near misses or mid-list, ~27% are complete misses.
+
+**By person** (strongest effect): M03 35/70 (0.50), M02 32/92 (0.35), M01 .18, F02 .17, F01 .15, M04 .13, M05 .11, F04/F03/F05 .05. M02+M03 = 67 of 140 failures from 162 queries. Failure rate rises as median sung pitch falls (M03 MIDI 48, M02 51 vs F-singers 60-64), and their median DTW cost to the true reference is 0.42-0.49 vs ~0.2 for the F-singers.
+- Hypothesis "CREPE-tiny is bad at low voices" tested on 12 failing M03 queries with CREPE-full: only 2/12 reach rank 1 (truth ranks mostly 80-390), 6 improved, 5 got worse. **Tracker size is not the main cause for M03**; the contour itself is far from the reference. n=12, indicative only.
+
+**By song:** 11/50 songs have 0 failures; top 5 songs hold 32% of failures, top 10 hold 51%. 4 songs fail >=50%. 0291_0002 fails 13/13.
+- **Evaluation artifact:** 7 of 403 two-segment music IDs have *identical* melodies in segment 1 and 2 (DTW cost 0.0); in VALID only music 0291. Ties are broken by song order, so 0291_0002 always loses to 0291_0001 (9 of the 10 "sibling" errors, and 0291_0001 queries win by tie-break). 31 VALID queries (4%) are affected. The sibling statistic of 7.1% is therefore mostly this one song; the identical references should be merged or ties scored as correct.
+
+**By query length:** not a usable signal. Failure rate by voiced duration: <8 s .20, 8-12 .13, 12-16 .38, 16-20 .05, >20 .10 (non-monotone, confounded by song and person). Every query is 0.85-1.19x the duration of its true reference (dataset property: the query hums the whole segment).
+
+**Likely causes**
+| Cause | Evidence | Verdict |
+|---|---|---|
+| Wrong tempo | 0 failures have query/truth duration ratio outside 0.6-1.6; range is 0.85-1.19 | not a cause for the true reference |
+| Wrong-length winner | 93/140 wrong top-1 refs differ >25% in length from the query (79 shorter-than-0.8x, 14 longer than 1.25x) | big contributor; see length-prior note |
+| Unvoiced gaps (>25% of voiced span) | 62% of failures vs 30% of successes | strong correlate |
+| Octave jumps (>=2% frames folded) | 14% (19) of failures vs 3% of successes; octave folding rescues only 18, just 1 among the flagged ones | minor |
+| Low periodicity (mean < 0.7) | 0 failures flagged | flag useless as set, no evidence either way |
+| Key/offset (median-centring mismatch) | best shift of -4..+4 semitones per reference rescues 47/140 (22 of the 67 M02+M03) | major |
+| Interval compression | scale 0.6-1.1 alone rescues 7/140 | no |
+| Unflagged by any signal | 52/140 (37%) | 24 of these rescued by key shift |
+
+**Rescue (rank 1 / top-5 / median rank, was 16):** octave_fold 18/49/16, voicing thr 0.3 14/41/24, **voicing thr 0.7 51/77/4**, **key shift 47/68/7**, length-normalised DTW 19/46/16, shift+scale 32/49/50 (worse than shift alone: a bigger search also lowers the cost of wrong references). Any of the five: 89/140. Uniquely rescued: thr0.7 30, key shift 23, others <=3. thr0.7 and key shift together rescue between 77 and 89 of 140.
+
+**Five examples** (plot): sibling segment (F01_0291_0002_1, the two contours are identical); octave/pickup spike (F01_0256_0002_1_D, rank 2); wrong ref twice the query length (F02_0034_0002_1_D, rank 2); key-offset case (F01_0034_0001_2_D, rank 30); unexplained low male voice (M03_0348_0001_1_DD, rank 900).
+
+**Proposed fixes (not implemented), ranked by expected gain (upper bounds, to be measured on VALID with full Top-1, ideally after the identical references are merged)**
+1. Stricter, cleaner voicing: threshold 0.7, plus drop voiced runs shorter than ~100 ms before gap filling. Upper bound +51/765 = +6.7 pt Top-1; risk: it changes every query's contour, so net gain may be much lower.
+2. Key-offset search: take the minimum DTW cost over shifts of -4..+4 semitones (10x DTW time, ~0.1 s/query). Upper bound +47/765 = +6.1 pt; targets M02/M03. Risk: also lowers wrong refs' cost.
+- Not proposed: a length gate (query length within ~0.8-1.25x of reference). It would probably help most on this benchmark but only because every HumTrans query hums the full segment; the live demo (5-15 s of an arbitrary part) needs subsequence matching, so a gate would inflate the benchmark and not carry to the demo.
