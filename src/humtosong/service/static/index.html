@@ -62,6 +62,11 @@ function reset() { $("err").textContent = ""; $("warn").textContent = ""; $("tim
 
 async function start() {
   reset();
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("err").textContent = "The browser blocks the microphone on this address because it is not secure (" +
+      location.protocol + "//" + location.host + "). Open the page over https://, or use http://localhost on the machine running the server.";
+    return;
+  }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   } catch (e) {
