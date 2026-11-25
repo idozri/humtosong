@@ -1,0 +1,12 @@
+data/
+.venv/
+.git/
+.github/
+notebooks/
+scripts/
+tests/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+AGENTS.md
+CLAUDE.md

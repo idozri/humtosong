@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hum to Song</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e2dc; --accent:#2f6fed; --rec:#d93b3b; --bar:#cfdcfb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --fg:#ecebe6; --muted:#9a9993; --card:#1f1f1d; --line:#33332f; --accent:#7aa2ff; --rec:#ff6b6b; --bar:#27375e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:32px 16px 64px; }
+  h1 { font-size:1.5rem; margin:0 0 4px; }
+  p.lead { color:var(--muted); margin:0 0 24px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; text-align:center; }
+  #count { font-size:4rem; font-weight:700; font-variant-numeric:tabular-nums; line-height:1.1; min-height:4.4rem; }
+  #status { color:var(--muted); min-height:1.5em; margin:4px 0 16px; }
+  button { font:inherit; font-weight:600; color:#fff; background:var(--accent); border:0; border-radius:999px; padding:12px 28px; cursor:pointer; }
+  button.rec { background:var(--rec); }
+  button:disabled { opacity:.5; cursor:default; }
+  #err { color:var(--rec); margin-top:16px; white-space:pre-wrap; }
+  #warn { color:var(--muted); margin-top:16px; font-size:.9rem; }
+  ol { list-style:none; padding:0; margin:24px 0 0; text-align:left; }
+  li { border:1px solid var(--line); background:var(--card); border-radius:10px; margin-bottom:8px; padding:10px 14px; position:relative; overflow:hidden; }
+  li .bar { position:absolute; inset:0 auto 0 0; background:var(--bar); z-index:0; }
+  li .row { position:relative; z-index:1; display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
+  li .name { font-weight:600; }
+  li .meta { color:var(--muted); font-size:.85rem; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  li small { position:relative; z-index:1; display:block; color:var(--muted); font-size:.8rem; }
+  #timings { color:var(--muted); font-size:.85rem; margin-top:16px; font-variant-numeric:tabular-nums; }
+  footer { color:var(--muted); font-size:.8rem; margin-top:32px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hum to Song</h1>
+  <p class="lead">Hum the melody for 10 seconds, without words. Stop early if you must, but 8&ndash;10 seconds works best.</p>
+  <div class="panel">
+    <div id="count">&nbsp;</div>
+    <div id="status">Ready.</div>
+    <button id="btn">Start humming</button>
+    <div id="err" role="alert"></div>
+    <div id="warn"></div>
+  </div>
+  <ol id="results" aria-live="polite"></ol>
+  <div id="timings"></div>
+  <footer>Songs are identified by dataset ID (HumTrans music ID and segment): the dataset has no titles. Needs a microphone and HTTPS or localhost.</footer>
+</main>
+<script>
+const SECONDS = 10;
+const $ = id => document.getElementById(id);
+let recorder = null, chunks = [], timer = null, stream = null;
+
+function pickMime() {
+  const c = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+  return c.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+}
+function setBusy(b) { $("btn").disabled = b; }
+function reset() { $("err").textContent = ""; $("warn").textContent = ""; $("timings").textContent = ""; $("results").innerHTML = ""; }
+
+async function start() {
+  reset();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    $("err").textContent = "Cannot use the microphone: " + e.message;
+    return;
+  }
+  const mime = pickMime();
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = upload;
+  recorder.start();
+  let left = SECONDS;
+  $("count").textContent = left;
+  $("status").textContent = "Recording... hum now.";
+  $("btn").textContent = "Stop";
+  $("btn").classList.add("rec");
+  timer = setInterval(() => {
+    left -= 1;
+    $("count").textContent = left;
+    if (left <= 0) stop();
+  }, 1000);
+}
+
+function stop() {
+  clearInterval(timer);
+  if (recorder && recorder.state !== "inactive") recorder.stop();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  $("btn").classList.remove("rec");
+  $("btn").textContent = "Start humming";
+  setBusy(true);
+}
+
+async function upload() {
+  $("count").innerHTML = "&nbsp;";
+  $("status").textContent = "Matching...";
+  const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+  const form = new FormData();
+  form.append("audio", blob, "hum." + (blob.type.includes("mp4") ? "mp4" : "webm"));
+  try {
+    const r = await fetch("/match", { method: "POST", body: form });
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+    show(j);
+    $("status").textContent = "Top 5 matches";
+  } catch (e) {
+    $("status").textContent = "Ready.";
+    $("err").textContent = "Matching failed: " + e.message;
+  } finally {
+    setBusy(false);
+  }
+}
+
+function show(j) {
+  const ol = $("results"); ol.innerHTML = "";
+  const costs = j.results.map(r => r.cost), best = Math.min(...costs), worst = Math.max(...costs);
+  for (const r of j.results) {
+    const li = document.createElement("li");
+    const w = worst === best ? 100 : 100 - 70 * (r.cost - best) / (worst - best);
+    li.innerHTML = '<div class="bar" style="width:' + w + '%"></div>' +
+      '<div class="row"><span class="name"></span><span class="meta"></span></div>';
+    li.querySelector(".name").textContent = r.rank + ". Music " + r.music_id + " · segment " + Number(r.segment_id);
+    li.querySelector(".meta").textContent = "cost " + r.cost.toFixed(2);
+    if (r.same_melody_as.length) {
+      const s = document.createElement("small");
+      s.textContent = "same melody: " + r.same_melody_as.join(", ");
+      li.appendChild(s);
+    }
+    ol.appendChild(li);
+  }
+  $("warn").textContent = (j.warnings || []).join(" ");
+  const t = j.timings_ms;
+  $("timings").textContent = "decode " + t.decode + " ms · pitch " + t.pitch + " ms · match " + t.match + " ms · total " + t.total + " ms · request " + j.request_id;
+}
+
+$("btn").addEventListener("click", () => { (recorder && recorder.state === "recording") ? stop() : start(); });
+</script>
+</body>
+</html>

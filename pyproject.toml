@@ -19,6 +19,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+service = [
+    "fastapi>=0.162.5",
+    "python-multipart>=0.0.32",
+    "uvicorn>=0.54.0",
+]
 
 [build-system]
 requires = ["hatchling"]
