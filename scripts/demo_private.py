@@ -1,0 +1,525 @@
+"""PRIVATE demo reference set from the Lakh MIDI "Clean MIDI" subset. Offline, local only.
+
+Everything this script reads or writes lives under data/ (gitignored, dockerignored):
+  data/private/dl/clean_midi.tar.gz   download (untrusted)
+  data/private/clean_midi/            extracted archive (untrusted)
+  data/private/melody_midi/*.mid      extracted monophonic melodies
+  data/private/previews/*.wav         synthesised previews of those melodies
+  data/private/candidates.json        ranked pool with per-song status
+  data/private/listen/index.html      listening page ("I know this song")
+  data/private/ticked.json            what you ticked (written by the page via `serve`)
+  data/demo_private/                  FINAL reference set: manifest.json + contours.npz
+
+Steps (run with an isolated interpreter, since the archive is untrusted data):
+  python -I scripts/demo_private.py extract
+  python -I scripts/demo_private.py select [--want 150]
+  python -I scripts/demo_private.py serve          # http://127.0.0.1:8765/, tick songs
+  python -I scripts/demo_private.py finalize       # ticked -> data/demo_private/
+
+This never touches data/refset, the HumTrans data or any matching code.
+Serve the result with:  HTS_REFERENCE_DIR=data/demo_private  (local run only, never in Docker).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tarfile
+import unicodedata
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+PRIV = ROOT / "data" / "private"
+ARCHIVE = PRIV / "dl" / "clean_midi.tar.gz"
+MIDI_ROOT = PRIV / "clean_midi"
+ORIG_NAMES = PRIV / "orig_names.json"
+MELODY = PRIV / "melody_midi"
+PREVIEWS = PRIV / "previews"
+LISTEN = PRIV / "listen"
+CANDIDATES = PRIV / "candidates.json"
+TICKED = PRIV / "ticked.json"
+FINAL = ROOT / "data" / "demo_private"
+
+PREVIEW_SEC = 25.0
+SR = 16000
+
+# ---- usability thresholds for a melody track (heuristic; the listening page is the real check)
+MIN_NOTES = 80
+MIN_SOUNDING_SEC = 45.0
+MAX_POLY = 0.25            # share of sounding time with 2+ notes at once (skyline is applied)
+PITCH_LO, PITCH_HI = 55, 86  # median pitch window (G3..D6): drops bass and very high pads
+MAX_SPREAD = 30            # p95-p5 pitch range in semitones
+
+GOOD_NAME = re.compile(r"melod|vocal|voice|lead|sing|vox|main|solo|tune|theme", re.I)
+BAD_NAME = re.compile(r"bass|drum|perc|chord|pad|rhythm|harm|back|bgv|chorus|strum|comp|arp|accomp|organ|string|choir", re.I)
+
+
+# ----------------------------------------------------------------------------- extract
+def cmd_extract(a) -> int:
+    if MIDI_ROOT.exists() and any(MIDI_ROOT.iterdir()):
+        print(f"already extracted: {MIDI_ROOT}")
+        return 0
+    if not ARCHIVE.is_file():
+        print(f"missing {ARCHIVE}: download http://hog.ee.columbia.edu/craffel/lmd/clean_midi.tar.gz there")
+        return 1
+    MIDI_ROOT.mkdir(parents=True)
+    bad = re.compile('[<>:"|?*' + ''.join(map(chr, range(32))) + ']')
+    index, skipped = {}, 0
+    with tarfile.open(ARCHIVE) as tf:
+        for m in tf:                      # regular .mid files only; names sanitised for Windows
+            parts = [x for x in m.name.split("/") if x not in ("", ".")]
+            if not m.isfile() or ".." in parts or not parts[-1].lower().endswith(".mid") or len(parts) < 2:
+                skipped += 1
+                continue
+            rel = parts[1:] if parts[0] == "clean_midi" else parts
+            safe = [bad.sub("_", x).rstrip(". ") or "_" for x in rel]
+            dest = MIDI_ROOT.joinpath(*safe)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(tf.extractfile(m).read())
+            index["/".join(safe)] = "/".join(rel)   # sanitised path -> original archive path
+    ORIG_NAMES.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    print(f"extracted {len(index)} .mid files to {MIDI_ROOT} ({skipped} other archive entries skipped)")
+    return 0
+
+
+# ----------------------------------------------------------------------------- names
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s)          # (live), [remix], (1)
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    s = re.sub(r"^(the|a) ", "", s)
+    return s
+
+
+def parse_file(rel: Path) -> tuple[str, str, str]:
+    """Clean MIDI layout: <Artist>/<Title>.<n>.mid  ->  (artist, title, normalised title)."""
+    artist = rel.parts[0].replace("_", " ").strip() if len(rel.parts) > 1 else ""
+    stem = re.sub(r"\.\d+$", "", rel.stem)
+    title = stem.replace("_", " ").strip()
+    return artist, title, norm(title)
+
+
+def title_ok(norm_title: str) -> bool:
+    return len(norm_title) >= 2 and norm_title not in {"untitled", "unknown", "track", "song", "intro", "midi"} \
+        and not norm_title.isdigit()
+
+
+def rank_songs() -> list[dict]:
+    """Group versions by (artist, title), dedupe by title keeping the artist with most versions.
+
+    Popularity = number of MIDI versions of the song in the Clean MIDI subset (more
+    independent transcriptions = better known); ties by the artist's total versions."""
+    groups: dict[tuple[str, str], dict] = {}
+    artist_total: dict[str, int] = defaultdict(int)
+    orig = json.loads(ORIG_NAMES.read_text(encoding="utf-8")) if ORIG_NAMES.is_file() else {}
+    for p in sorted(MIDI_ROOT.rglob("*.mid")):
+        rel = p.relative_to(MIDI_ROOT)
+        artist, title, nt = parse_file(Path(orig.get(rel.as_posix(), rel.as_posix())))
+        if not artist or not title_ok(nt):
+            continue
+        na = norm(artist)
+        artist_total[na] += 1
+        g = groups.setdefault((na, nt), {"artist": artist, "title": title, "versions": []})
+        g["versions"].append(rel.as_posix())
+    best: dict[str, dict] = {}   # title-level dedupe
+    dropped = 0
+    for (na, nt), g in groups.items():
+        g["n_versions"] = len(g["versions"])
+        g["artist_total"] = artist_total[na]
+        cur = best.get(nt)
+        if cur is None:
+            best[nt] = g
+        else:
+            dropped += 1
+            if (g["n_versions"], g["artist_total"]) > (cur["n_versions"], cur["artist_total"]):
+                best[nt] = g
+    ranked = sorted(best.values(), key=lambda g: (-g["n_versions"], -g["artist_total"], g["artist"], g["title"]))
+    print(f"{len(groups)} (artist,title) groups -> {len(ranked)} titles ({dropped} dropped as same title, other artist)")
+    return ranked
+
+
+# ----------------------------------------------------------------------------- MIDI analysis
+def read_tracks(path: Path) -> list[dict]:
+    """Per-track notes in seconds. Tempo map is global (all tracks). Drums (ch 10) skipped."""
+    import mido
+
+    mf = mido.MidiFile(path, clip=True)
+    if mf.type == 2:
+        raise ValueError("type 2 midi")
+    tpb = mf.ticks_per_beat
+    tempos = [(0, 500000)]
+    for tr in mf.tracks:
+        t = 0
+        for m in tr:
+            t += m.time
+            if m.type == "set_tempo":
+                tempos.append((t, m.tempo))
+    tempos.sort()
+    tt = np.array([x[0] for x in tempos], dtype=np.float64)
+    tm = np.array([x[1] for x in tempos], dtype=np.float64)
+    cum = np.concatenate([[0.0], np.cumsum(np.diff(tt) * tm[:-1] / 1e6 / tpb)])
+
+    def sec(tick: float) -> float:
+        i = max(int(np.searchsorted(tt, tick, side="right")) - 1, 0)
+        return float(cum[i] + (tick - tt[i]) * tm[i] / 1e6 / tpb)
+
+    out = []
+    for ti, tr in enumerate(mf.tracks):
+        name, t, open_, notes, prog = "", 0, defaultdict(list), [], None
+        for m in tr:
+            t += m.time
+            if m.type == "track_name" and not name:
+                name = m.name.strip()
+            elif m.type == "program_change" and prog is None:
+                prog = m.program
+            elif m.type == "note_on" and m.velocity > 0 and m.channel != 9:
+                open_[(m.channel, m.note)].append(t)
+            elif m.type in ("note_off", "note_on") and m.channel != 9:
+                st = open_.get((m.channel, m.note))
+                if st:
+                    notes.append((sec(st.pop(0)), sec(t), m.note))
+        for (_, note), sts in open_.items():
+            for st in sts:
+                notes.append((sec(st), sec(t), note))
+        if notes:
+            arr = np.array(sorted(notes), dtype=np.float64)
+            out.append({"index": ti, "name": name, "program": prog, "notes": arr})
+    return out
+
+
+def poly_share(notes: np.ndarray) -> tuple[float, float]:
+    """(sounding seconds, share of sounding time with 2+ simultaneous notes)."""
+    ev = np.concatenate([np.c_[notes[:, 0], np.ones(len(notes))], np.c_[notes[:, 1], -np.ones(len(notes))]])
+    ev = ev[np.lexsort((ev[:, 1], ev[:, 0]))]          # ends before starts at equal time
+    cnt = np.cumsum(ev[:, 1])
+    dt = np.diff(ev[:, 0])
+    c = cnt[:-1]
+    sounding = float(dt[c >= 1].sum())
+    return sounding, (float(dt[c >= 2].sum()) / sounding if sounding > 0 else 1.0)
+
+
+def to_mono(notes: np.ndarray, chord_window: float = 0.03) -> np.ndarray:
+    """Skyline: simultaneous onsets keep the highest note; a note ends where the next starts."""
+    keep: list[list[float]] = []
+    for s, e, p in notes:
+        if keep and s - keep[-1][0] <= chord_window:
+            if p > keep[-1][2]:
+                keep[-1] = [s, e, p]
+            continue
+        keep.append([s, e, p])
+    m = np.array(keep)
+    m[:-1, 1] = np.minimum(m[:-1, 1], m[1:, 0])
+    m = m[(m[:, 1] - m[:, 0]) >= 0.02]
+    return m
+
+
+def score_track(tr: dict) -> dict | None:
+    notes = tr["notes"]
+    if len(notes) < MIN_NOTES:
+        return None
+    sounding, poly = poly_share(notes)
+    pitches = notes[:, 2]
+    med, spread = float(np.median(pitches)), float(np.percentile(pitches, 95) - np.percentile(pitches, 5))
+    reasons = []
+    if sounding < MIN_SOUNDING_SEC:
+        reasons.append("short")
+    if poly > MAX_POLY:
+        reasons.append("polyphonic")
+    if not PITCH_LO <= med <= PITCH_HI:
+        reasons.append("register")
+    if spread > MAX_SPREAD:
+        reasons.append("wide")
+    prog = tr["program"]
+    if prog is not None and (prog >= 112 or 32 <= prog <= 39):   # percussive/sfx, bass
+        reasons.append("instrument")
+    name = tr["name"]
+    score = (3.0 if GOOD_NAME.search(name) else 0.0) - (2.0 if BAD_NAME.search(name) else 0.0) \
+        + min(sounding / 150.0, 1.0) * 2 - poly * 4 - abs(med - 70) / 20.0
+    return {"track": tr["index"], "name": name, "program": prog, "notes": len(notes), "sounding_sec": round(sounding, 1),
+            "poly": round(poly, 3), "median_pitch": med, "usable": not reasons, "fail": reasons, "score": round(score, 3)}
+
+
+def analyse_song(g: dict) -> tuple[dict, np.ndarray | None]:
+    """Best melody track over all versions of the song, or a reason it has none."""
+    best, best_notes, errors, fails = None, None, 0, defaultdict(int)
+    for rel in g["versions"]:
+        try:
+            tracks = read_tracks(MIDI_ROOT / rel)
+        except Exception:
+            errors += 1
+            continue
+        for tr in tracks:
+            sc = score_track(tr)
+            if sc is None:
+                fails["few_notes"] += 1
+                continue
+            for r in sc["fail"]:
+                fails[r] += 1
+            if sc["usable"] and (best is None or sc["score"] > best["score"]):
+                best, best_notes = {**sc, "source": rel}, tr["notes"]
+    info = {"unreadable_versions": errors, "fail_counts": dict(fails)}
+    if best is None:
+        return {**info, "usable": False}, None
+    return {**info, "usable": True, **best}, to_mono(best_notes)
+
+
+# ----------------------------------------------------------------------------- outputs
+def write_midi(notes: np.ndarray, path: Path) -> None:
+    import mido
+
+    tpb, tempo = 480, 500000                      # 1 tick = 1/960 s
+    mid = mido.MidiFile(ticks_per_beat=tpb)
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    tr.append(mido.MetaMessage("set_tempo", tempo=tempo, time=0))
+    tr.append(mido.Message("program_change", program=0, time=0))
+    ev = []
+    for s, e, p in notes:
+        ev.append((round(s * 960), 1, int(p)))
+        ev.append((round(e * 960), 0, int(p)))
+    ev.sort()
+    last = 0
+    for tick, on, p in ev:
+        tr.append(mido.Message("note_on" if on else "note_off", note=p, velocity=80 if on else 0, time=tick - last))
+        last = tick
+    mid.save(path)
+
+
+def render_preview(notes: np.ndarray, path: Path) -> None:
+    import soundfile as sf
+
+    t0 = notes[0, 0]
+    n = notes[notes[:, 0] < t0 + PREVIEW_SEC]
+    y = np.zeros(int((PREVIEW_SEC + 1.0) * SR), dtype=np.float64)
+    for s, e, p in n:
+        a, b = int((s - t0) * SR), int((min(e, t0 + PREVIEW_SEC) - t0) * SR)
+        if b - a < 8:
+            continue
+        t = np.arange(b - a) / SR
+        f = 440.0 * 2 ** ((p - 69) / 12)
+        w = np.sin(2 * np.pi * f * t) + 0.4 * np.sin(4 * np.pi * f * t) + 0.15 * np.sin(6 * np.pi * f * t)
+        env = np.minimum(t / 0.01, 1.0) * np.minimum((t[-1] - t) / 0.03 + 0.0, 1.0) * np.exp(-1.2 * t)
+        y[a:b] += w * np.maximum(env, 0) * 0.5
+    y = y[: int(PREVIEW_SEC * SR)]
+    pk = np.max(np.abs(y)) or 1.0
+    sf.write(path, (0.8 * y / pk).astype(np.float32), SR, subtype="PCM_16")
+
+
+def cmd_select(a) -> int:
+    if not MIDI_ROOT.exists():
+        print("run `extract` first")
+        return 1
+    for d in (MELODY, PREVIEWS, LISTEN):
+        d.mkdir(parents=True, exist_ok=True)
+    ranked = rank_songs()
+    out, usable, examined = [], 0, 0
+    for g in ranked:
+        if usable >= a.want or examined >= a.max_examine:
+            break
+        examined += 1
+        info, mono = analyse_song(g)
+        sid = f"L{examined:04d}_0001"
+        row = {"id": sid, "rank": examined, "artist": g["artist"], "title": g["title"],
+               "n_versions": g["n_versions"], **info}
+        if mono is not None:
+            write_midi(mono, MELODY / f"{sid}.mid")
+            render_preview(mono, PREVIEWS / f"{sid}.wav")
+            row["mono_notes"] = int(len(mono))
+            usable += 1
+        out.append(row)
+        if examined % 25 == 0:
+            print(f"  examined {examined}, usable {usable}", flush=True)
+    CANDIDATES.write_text(json.dumps({"want": a.want, "songs": out}, ensure_ascii=False, indent=1), encoding="utf-8")
+    nomel = [r for r in out if not r["usable"]]
+    unreadable = [r for r in nomel if r["unreadable_versions"] == r["n_versions"]]
+    print(f"\nexamined {examined} most popular titles in order; usable melody: {usable}; "
+          f"NO usable melody track: {len(nomel)} ({len(unreadable)} of them unreadable files)")
+    why: dict[str, int] = defaultdict(int)
+    for r in nomel:
+        for k in r["fail_counts"]:
+            why[k] += 1
+    print("songs with no usable melody, by failure reason seen in at least one track:", dict(why))
+    write_page(out)
+    print(f"listening page: {LISTEN / 'index.html'}  (open it with `serve`)")
+    return 0
+
+
+# ----------------------------------------------------------------------------- page + server
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Private demo songs: listening page</title>
+<style>
+:root{--bg:#fff;--fg:#1d2129;--mut:#667;--card:#f4f5f8;--acc:#2a6df4;--ok:#17803d}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--fg:#e6e8ec;--mut:#99a;--card:#1e2128;--acc:#6f9bff;--ok:#4cc27a}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid #8884;padding:10px 16px;z-index:2}
+h1{font-size:1.1rem;margin:0 0 4px}.mut{color:var(--mut);font-size:.85rem}
+main{padding:12px 16px;max-width:760px;margin:auto}
+.card{background:var(--card);border-radius:10px;padding:10px 12px;margin:8px 0;display:grid;gap:6px}
+.card.on{outline:2px solid var(--ok)}
+.t{font-weight:600}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+audio{width:100%;max-width:420px}label{display:flex;gap:8px;align-items:center;cursor:pointer;font-weight:600}
+input[type=checkbox]{width:22px;height:22px}button{font:inherit;padding:6px 12px;border-radius:8px;border:1px solid #8886;background:var(--card);color:var(--fg)}
+#status{margin-left:8px}
+</style></head><body>
+<header><h1>Do you know this song? (LOCAL ONLY, never served by the demo)</h1>
+<div class="row"><span id="count"></span><label class="mut"><input type="checkbox" id="only"> ticked only</label>
+<button id="save">Save ticks</button><span id="status" class="mut"></span></div>
+<div class="mut">Previews are the extracted melody, played as plain synth tones. If it is not the tune, leave it unticked.</div></header>
+<main id="list"></main>
+<script>
+const SONGS = __SONGS__;
+let ticked = new Set();
+const $ = id => document.getElementById(id);
+function render(){
+  const only = $('only').checked, box = $('list'); box.textContent = '';
+  for (const s of SONGS){
+    if (only && !ticked.has(s.id)) continue;
+    const d = document.createElement('div'); d.className = 'card' + (ticked.has(s.id) ? ' on' : '');
+    const t = document.createElement('div'); t.className = 't'; t.textContent = '#' + s.rank + '  ' + s.artist + ' \\u2013 ' + s.title;
+    const m = document.createElement('div'); m.className = 'mut';
+    m.textContent = s.n_versions + ' MIDI versions \\u00b7 track "' + (s.name || '(unnamed)') + '" \\u00b7 ' + s.mono_notes + ' notes' + (s.guess ? ' \u00b7 GUESSED track (name does not say melody/vocal)' : '');
+    const a = document.createElement('audio'); a.controls = true; a.preload = 'none'; a.src = '/previews/' + s.id + '.wav';
+    const l = document.createElement('label'), c = document.createElement('input'); c.type = 'checkbox'; c.checked = ticked.has(s.id);
+    c.onchange = () => { c.checked ? ticked.add(s.id) : ticked.delete(s.id); d.classList.toggle('on', c.checked); save(false); counts(); };
+    l.append(c, 'I know this song'); d.append(t, m, a, l); box.append(d);
+  }
+  counts();
+}
+function counts(){ $('count').textContent = ticked.size + ' ticked of ' + SONGS.length; }
+async function save(show){
+  try {
+    const r = await fetch('/api/ticked', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids:[...ticked]})});
+    $('status').textContent = r.ok ? 'saved ' + ticked.size : 'save failed (' + r.status + ')';
+  } catch(e){ $('status').textContent = 'save failed: ' + e; }
+}
+$('save').onclick = () => save(true); $('only').onchange = render;
+fetch('/api/ticked').then(r => r.json()).then(j => { ticked = new Set(j.ids); render(); }).catch(() => render());
+</script></body></html>
+"""
+
+
+def write_page(rows: list[dict]) -> None:
+    keep = [{**{k: r[k] for k in ("id", "rank", "artist", "title", "n_versions", "name", "mono_notes")},
+             "guess": not GOOD_NAME.search(r["name"] or "")}
+            for r in rows if r["usable"]]
+    blob = json.dumps(keep, ensure_ascii=False).replace("</", "<\\/")
+    LISTEN.mkdir(parents=True, exist_ok=True)
+    (LISTEN / "index.html").write_text(PAGE.replace("__SONGS__", blob), encoding="utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "private-listen"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self) -> bool:  # refuse DNS-rebinding style requests
+        return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, b"forbidden", "text/plain")
+        path = self.path.split("?")[0]
+        if path == "/":
+            return self._send(200, (LISTEN / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/ticked":
+            ids = json.loads(TICKED.read_text(encoding="utf-8"))["ids"] if TICKED.is_file() else []
+            return self._send(200, json.dumps({"ids": ids}).encode(), "application/json")
+        m = re.fullmatch(r"/previews/(L\d{4}_0001)\.wav", path)
+        if m and (PREVIEWS / f"{m[1]}.wav").is_file():
+            return self._send(200, (PREVIEWS / f"{m[1]}.wav").read_bytes(), "audio/wav")
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        if not self._host_ok() or self.path != "/api/ticked" or self.headers.get("Content-Type") != "application/json":
+            return self._send(403, b"forbidden", "text/plain")
+        n = int(self.headers.get("Content-Length", "0"))
+        if n > 100_000:
+            return self._send(413, b"too large", "text/plain")
+        try:
+            ids = json.loads(self.rfile.read(n))["ids"]
+            known = {r["id"] for r in json.loads(CANDIDATES.read_text(encoding="utf-8"))["songs"] if r["usable"]}
+            ids = sorted({i for i in ids if i in known})
+        except (ValueError, KeyError, TypeError):
+            return self._send(400, b"bad request", "text/plain")
+        TICKED.write_text(json.dumps({"ids": ids}), encoding="utf-8")
+        self._send(200, b"{}", "application/json")
+
+
+def cmd_serve(a) -> int:
+    if not (LISTEN / "index.html").is_file():
+        print("run `select` first")
+        return 1
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)   # loopback only
+    print(f"http://127.0.0.1:{a.port}/   (Ctrl+C to stop; ticks are saved to {TICKED})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+# ----------------------------------------------------------------------------- finalize
+def cmd_finalize(a) -> int:
+    from humtosong import contour
+    from humtosong.service import refset
+
+    ticked = json.loads(a.ticked.read_text(encoding="utf-8"))["ids"]
+    rows = {r["id"]: r for r in json.loads(CANDIDATES.read_text(encoding="utf-8"))["songs"] if r["usable"]}
+    missing = [i for i in ticked if i not in rows]
+    if missing:
+        print(f"unknown ids in {a.ticked}: {missing[:5]}")
+        return 1
+    if not ticked:
+        print("nothing ticked")
+        return 1
+    contours = {i: contour.midi_contour(MELODY / f"{i}.mid") for i in ticked}
+    meta = {i: {"artist": rows[i]["artist"], "title": rows[i]["title"]} for i in ticked}
+    refset.build(contours, a.out, meta)
+    mpath = a.out / refset.MANIFEST                         # add the source file to each entry
+    man = json.loads(mpath.read_text(encoding="utf-8"))
+    for e in man["songs"]:
+        e["source"] = f"clean_midi/{rows[e['id']]['source']}"
+    mpath.write_text(json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
+    ref = refset.load(a.out)                                # same loader the service uses
+    print(f"{len(ref.songs)} songs, {ref.n_classes} distinct melodies -> {a.out}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("extract").set_defaults(fn=cmd_extract)
+    sub.add_parser("page", help="rewrite the listening page from candidates.json").set_defaults(
+        fn=lambda a: write_page(json.loads(CANDIDATES.read_text(encoding="utf-8"))["songs"]) or 0)
+    s = sub.add_parser("select")
+    s.add_argument("--want", type=int, default=150, help="stop after this many usable songs")
+    s.add_argument("--max-examine", type=int, default=600)
+    s.set_defaults(fn=cmd_select)
+    s = sub.add_parser("serve")
+    s.add_argument("--port", type=int, default=8765)
+    s.set_defaults(fn=cmd_serve)
+    s = sub.add_parser("finalize")
+    s.add_argument("--ticked", type=Path, default=TICKED)
+    s.add_argument("--out", type=Path, default=FINAL)
+    s.set_defaults(fn=cmd_finalize)
+    a = ap.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
