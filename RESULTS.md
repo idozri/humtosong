@@ -260,3 +260,8 @@ Code: `scripts/demo_private.py` (`extract | select | serve | finalize`), tests `
 | random 10 s | ±12 | 0.987 | 0.993 | 0.988 |
 - Cause: queries are centred on the excerpt's median, references on the whole song's median; 18-22% of excerpts are more than 4.5 semitones apart, outside the ±4 search. HumTrans references are short segments, so frozen-v1 was never exposed to this.
 - Not measured: real hums on this set, the effect of ±12 on false matches with noisy queries, match latency with ±12, and the alternative of cutting references into short overlapping segments. No config changed.
+
+## 2026-11-29 Own-voice recording tool (tooling only; nothing measured, no matching code changed)
+Code: `scripts/record_hums.py` (loopback-only page over the 150 demo songs), tests `tests/test_record_hums.py`. Run `python scripts/record_hums.py`, open http://127.0.0.1:8766/. Recorder settings are copied from the demo page (test checks they stay identical); up to 10 s, saved as received (no transcoding) to gitignored `data/demo_hums/` as `<song_id>__<timestamp>__<part>.<ext>` plus one line in `manifest.jsonl` (file, song_id, artist, title, date, part). The counter ignores manifest lines whose audio file was deleted. `.gitignore` now also excludes webm/ogg/mp4/m4a.
+- Checked in headless Chrome with a fake microphone against a scratch data directory: auto-stop take decoded to 9.96 s opus, manual stop 2.46 s, counter 2 hums / 1 song, no JS errors. Not checked: a real microphone.
+- No test-set hums recorded yet. Before evaluating them, note the key-search finding in the self-retrieval entry above.

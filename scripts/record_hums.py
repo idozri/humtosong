@@ -1,0 +1,340 @@
+"""Local recording tool for the own-voice test set. Loopback only, never part of the service.
+
+  python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
+
+Reads the song list from data/demo_private/manifest.json (only id, artist, title).
+Writes only under data/demo_hums/ (gitignored, dockerignored):
+  <song_id>__<YYYYmmdd-HHMMSS-ffffff>__<part>.<webm|ogg|mp4>   the browser recording, as received
+  manifest.jsonl   one JSON line per recording: file, song_id, artist, title, date, part
+
+The counter only counts manifest lines whose file still exists, so a bad take is
+removed by deleting its audio file.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import threading
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+PARTS = ("chorus", "verse", "other")
+EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4"}   # what the demo recorder can produce
+MAX_BYTES = 10 * 1024 * 1024
+
+
+class Store:
+    """Song list and recordings under one data directory. `data` is only changed by tests."""
+
+    def __init__(self, data: Path = DATA):
+        self.data = data.resolve()
+        self.out = self.data / "demo_hums"
+        self.manifest = self.out / "manifest.jsonl"
+        man = json.loads((self.data / "demo_private" / "manifest.json").read_text(encoding="utf-8"))
+        self.songs = {s["id"]: {"id": s["id"], "artist": s["artist"], "title": s["title"]} for s in man["songs"]}
+        bad = [i for i in self.songs if not re.fullmatch(r"[A-Za-z0-9_-]+", i)]
+        if bad:
+            raise ValueError(f"song ids unusable in a file name: {bad[:5]}")
+        self.lock = threading.Lock()
+        self._check_inside()
+
+    def _check_inside(self) -> None:
+        """Refuse to write if data/demo_hums (or its manifest) is a link leading out of data/."""
+        for p in (self.out, self.manifest):
+            if not p.resolve().is_relative_to(self.data):
+                raise ValueError(f"{p} resolves outside {self.data}: refusing to write")
+
+    def recordings(self) -> list[dict]:
+        if not self.manifest.is_file():
+            return []
+        rows = []
+        for line in self.manifest.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+                if (self.out / row["file"]).is_file():
+                    rows.append(row)
+            except (ValueError, KeyError, TypeError):
+                print(f"warning: unreadable line in {self.manifest}: {line[:80]!r}", file=sys.stderr)
+        return rows
+
+    def state(self) -> dict:
+        per_song: dict[str, int] = {}
+        for r in self.recordings():
+            per_song[r["song_id"]] = per_song.get(r["song_id"], 0) + 1
+        return {"hums": sum(per_song.values()), "songs_hummed": len(per_song), "per_song": per_song}
+
+    def save(self, song_id: str, part: str, mime: str, audio: bytes) -> dict:
+        """The file name is built from whitelisted values only; nothing from the client is used as a path."""
+        if song_id not in self.songs:
+            raise ValueError("unknown song id")
+        if part not in PARTS:
+            raise ValueError(f"part must be one of {', '.join(PARTS)}")
+        ext = EXT.get(mime.split(";")[0].strip().lower())
+        if ext is None:
+            raise ValueError(f"unsupported audio type {mime!r}")
+        if not 0 < len(audio) <= MAX_BYTES:
+            raise ValueError("recording is empty or too large")
+        song = self.songs[song_id]
+        with self.lock:
+            self._check_inside()
+            self.out.mkdir(parents=True, exist_ok=True)
+            now = datetime.now().astimezone()
+            name = f"{song_id}__{now:%Y%m%d-%H%M%S-%f}__{part}.{ext}"
+            with open(self.out / name, "xb") as f:      # never overwrites an earlier take
+                f.write(audio)
+            row = {"file": name, "song_id": song_id, "artist": song["artist"], "title": song["title"],
+                   "date": now.isoformat(timespec="seconds"), "part": part}
+            with open(self.manifest, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return row
+
+
+# pickMime() and the getUserMedia constraints are copied from the demo page
+# (src/humtosong/service/static/index.html); tests/test_record_hums.py checks they stay identical.
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Record test hums</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1d1d1b;--mut:#6b6b66;--card:#fff;--line:#e3e2dc;--acc:#2f6fed;--rec:#d93b3b;--sel:#cfdcfb}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ecebe6;--mut:#9a9993;--card:#1f1f1d;--line:#33332f;--acc:#7aa2ff;--rec:#ff6b6b;--sel:#27375e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
+main{max-width:620px;margin:0 auto;padding:0 16px 48px}
+header{position:sticky;top:0;background:var(--bg);padding:12px 0;border-bottom:1px solid var(--line)}
+#counter{font-weight:700;font-variant-numeric:tabular-nums}
+#picked{margin:8px 0;min-height:1.5em;overflow-wrap:anywhere}
+.row{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+button{font:inherit;cursor:pointer}
+#btn{font-weight:600;color:#fff;background:var(--acc);border:0;border-radius:999px;padding:10px 24px}
+#btn.rec{background:var(--rec)}
+#btn:disabled{opacity:.5;cursor:default}
+fieldset{border:0;padding:0;margin:0;display:flex;gap:12px}
+#status{color:var(--mut);min-height:1.5em;margin-top:6px}
+#err{color:var(--rec)}
+#filter{width:100%;font:inherit;padding:10px 14px;margin:12px 0;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:10px}
+ul{list-style:none;padding:0;margin:0}
+li button{display:flex;justify-content:space-between;gap:12px;width:100%;text-align:left;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin-bottom:6px}
+li button.on{background:var(--sel);border-color:var(--acc)}
+.n{color:var(--mut);white-space:nowrap;font-variant-numeric:tabular-nums}
+</style></head><body><main>
+<header>
+  <div id="counter" aria-live="polite">Loading...</div>
+  <div id="picked">Pick a song below.</div>
+  <div class="row">
+    <fieldset id="parts" aria-label="Which part">
+      <label><input type="radio" name="part" value="chorus"> chorus</label>
+      <label><input type="radio" name="part" value="verse"> verse</label>
+      <label><input type="radio" name="part" value="other"> other</label>
+    </fieldset>
+    <button id="btn" disabled>Record</button>
+  </div>
+  <div id="status" aria-live="polite"></div>
+  <div id="err" role="alert"></div>
+</header>
+<input id="filter" type="search" placeholder="Search artist or title" aria-label="Search songs" autocomplete="off">
+<ul id="list"></ul>
+</main>
+<script>
+const SECONDS = 10;
+const $ = id => document.getElementById(id);
+let songs = [], perSong = {}, selected = null, recorder = null, chunks = [], timer = null, stream = null, busy = false;
+
+function pickMime() {
+  const c = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+  return c.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+}
+const part = () => { const r = document.querySelector("input[name=part]:checked"); return r ? r.value : null; };
+const name = s => s.artist + " - " + s.title;
+const recording = () => recorder && recorder.state === "recording";
+
+// song and part are locked from the click until the take is saved, so it cannot be mislabelled
+function controls() {
+  $("btn").disabled = !recording() && (busy || !selected || !part());
+  $("parts").disabled = busy;
+  document.querySelectorAll("#list button").forEach(b => b.disabled = busy);
+}
+function render() {
+  const q = $("filter").value.trim().toLowerCase();
+  $("list").textContent = "";
+  for (const s of songs.filter(s => !q || name(s).toLowerCase().includes(q))) {
+    const li = document.createElement("li"), b = document.createElement("button");
+    const t = document.createElement("span"), n = document.createElement("span");
+    t.textContent = name(s);
+    n.className = "n";
+    n.textContent = perSong[s.id] ? perSong[s.id] + " recorded" : "";
+    b.type = "button";
+    b.classList.toggle("on", !!selected && selected.id === s.id);
+    b.append(t, n);
+    b.onclick = () => select(s);
+    li.append(b);
+    $("list").append(li);
+  }
+  controls();
+}
+function select(s) {
+  if (!selected || selected.id !== s.id) document.querySelectorAll("input[name=part]").forEach(r => r.checked = false);
+  selected = s;
+  $("picked").textContent = "Selected: " + name(s);
+  $("status").textContent = "Choose the part, then record.";
+  $("err").textContent = "";
+  render();
+}
+function showState(j) {
+  perSong = j.per_song;
+  $("counter").textContent = j.hums + " hum" + (j.hums === 1 ? "" : "s") + " recorded, " +
+    j.songs_hummed + " different song" + (j.songs_hummed === 1 ? "" : "s");
+}
+async function api(url, options) {
+  const r = await fetch(url, options);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+async function start() {
+  $("err").textContent = "";
+  busy = true; controls();
+  const song = selected, which = part();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const mime = pickMime();
+    recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    chunks = [];
+    recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => save(song, which);
+    recorder.start();
+  } catch (e) {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    busy = false; controls();
+    $("err").textContent = "Cannot use the microphone: " + e.message;
+    return;
+  }
+  let left = SECONDS;
+  $("status").textContent = "Recording... " + left + " s";
+  $("btn").textContent = "Stop";
+  $("btn").classList.add("rec");
+  controls();
+  timer = setInterval(() => {
+    left -= 1;
+    $("status").textContent = "Recording... " + left + " s";
+    if (left <= 0) stop();
+  }, 1000);
+}
+function stop() {
+  clearInterval(timer);
+  if (recording()) recorder.stop();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  $("btn").classList.remove("rec");
+  $("btn").textContent = "Record";
+  controls();
+}
+async function save(song, which) {
+  $("status").textContent = "Saving...";
+  const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+  try {
+    const j = await api("/api/hums?" + new URLSearchParams({ song_id: song.id, part: which }),
+      { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
+    showState(j);
+    $("status").textContent = "Saved " + j.saved.file;
+  } catch (e) {
+    $("status").textContent = "";
+    $("err").textContent = "NOT saved: " + e.message;
+  } finally {
+    busy = false; render();
+  }
+}
+$("btn").onclick = () => recording() ? stop() : start();
+$("filter").oninput = render;
+$("parts").onchange = controls;
+Promise.all([api("/api/songs"), api("/api/state")])
+  .then(([s, st]) => { songs = s.songs; showState(st); render(); })
+  .catch(e => { $("err").textContent = "Could not load: " + e.message; });
+</script>
+</body></html>
+"""
+
+
+def make_server(store: Store, port: int) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "record-hums"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, obj: dict) -> None:
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def _local(self) -> bool:   # refuse DNS rebinding and pages from other origins
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin")
+            return host.split(":")[0] in ("127.0.0.1", "localhost") and origin in (None, f"http://{host}")
+
+        def do_GET(self):
+            if not self._local():
+                return self._json(403, {"error": "forbidden"})
+            path = urlsplit(self.path).path
+            if path == "/":
+                return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            if path == "/api/songs":
+                rows = sorted(store.songs.values(), key=lambda s: (s["artist"].casefold(), s["title"].casefold()))
+                return self._json(200, {"songs": rows})
+            if path == "/api/state":
+                return self._json(200, store.state())
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            url = urlsplit(self.path)
+            if not self._local() or url.path != "/api/hums":
+                return self._json(403, {"error": "forbidden"})
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._json(411, {"error": "length required"})
+            if not 0 < n <= MAX_BYTES:
+                return self._json(413, {"error": "recording is empty or too large"})
+            audio = self.rfile.read(n)
+            q = parse_qs(url.query)
+            try:
+                if len(audio) != n:
+                    raise ValueError("upload was cut off")
+                row = store.save(q.get("song_id", [""])[0], q.get("part", [""])[0],
+                                 self.headers.get("Content-Type", ""), audio)
+            except (ValueError, OSError) as e:
+                return self._json(400, {"error": str(e)})
+            self._json(200, {"saved": row, **store.state()})
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)   # loopback only
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=8766)
+    a = ap.parse_args(argv)
+    try:
+        store = Store()
+    except (OSError, ValueError, KeyError) as e:
+        print(f"cannot start: {e}")
+        return 1
+    srv = make_server(store, a.port)
+    print(f"http://127.0.0.1:{a.port}/   (Ctrl+C to stop; {len(store.songs)} songs, saving to {store.out})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
