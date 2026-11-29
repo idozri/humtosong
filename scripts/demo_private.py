@@ -16,6 +16,13 @@ Steps (run with an isolated interpreter, since the archive is untrusted data):
   python -I scripts/demo_private.py serve          # http://127.0.0.1:8765/, tick songs
   python -I scripts/demo_private.py finalize       # ticked -> data/demo_private/
 
+Checking and trimming the finished set:
+  python -I scripts/demo_private.py full-previews --ids L0001_0001 L0002_0001   # or --all
+      whole-melody WAVs + track details in data/private/previews_full/
+  python -I scripts/demo_private.py segments data/private/segments.csv
+      data/demo_segments/: each reference cut to a 15-25 s segment you chose. CSV lines are
+      song_id,start,end with times (seconds or m:ss) as heard in the full-length preview.
+
 This never touches data/refset, the HumTrans data or any matching code.
 Serve the result with:  HTS_REFERENCE_DIR=data/demo_private  (local run only, never in Docker).
 """
@@ -290,14 +297,14 @@ def write_midi(notes: np.ndarray, path: Path) -> None:
     mid.save(path)
 
 
-def render_preview(notes: np.ndarray, path: Path) -> None:
+def render_preview(notes: np.ndarray, path: Path, seconds: float = PREVIEW_SEC) -> None:
     import soundfile as sf
 
     t0 = notes[0, 0]
-    n = notes[notes[:, 0] < t0 + PREVIEW_SEC]
-    y = np.zeros(int((PREVIEW_SEC + 1.0) * SR), dtype=np.float64)
+    n = notes[notes[:, 0] < t0 + seconds]
+    y = np.zeros(int((seconds + 1.0) * SR), dtype=np.float64)
     for s, e, p in n:
-        a, b = int((s - t0) * SR), int((min(e, t0 + PREVIEW_SEC) - t0) * SR)
+        a, b = int((s - t0) * SR), int((min(e, t0 + seconds) - t0) * SR)
         if b - a < 8:
             continue
         t = np.arange(b - a) / SR
@@ -305,7 +312,7 @@ def render_preview(notes: np.ndarray, path: Path) -> None:
         w = np.sin(2 * np.pi * f * t) + 0.4 * np.sin(4 * np.pi * f * t) + 0.15 * np.sin(6 * np.pi * f * t)
         env = np.minimum(t / 0.01, 1.0) * np.minimum((t[-1] - t) / 0.03 + 0.0, 1.0) * np.exp(-1.2 * t)
         y[a:b] += w * np.maximum(env, 0) * 0.5
-    y = y[: int(PREVIEW_SEC * SR)]
+    y = y[: int(seconds * SR)]
     pk = np.max(np.abs(y)) or 1.0
     sf.write(path, (0.8 * y / pk).astype(np.float32), SR, subtype="PCM_16")
 
@@ -500,6 +507,130 @@ def cmd_finalize(a) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- full previews
+GM = """Acoustic Grand Piano|Bright Acoustic Piano|Electric Grand Piano|Honky-tonk Piano|Electric Piano 1|Electric Piano 2|Harpsichord|Clavinet|Celesta|Glockenspiel|Music Box|Vibraphone|Marimba|Xylophone|Tubular Bells|Dulcimer|Drawbar Organ|Percussive Organ|Rock Organ|Church Organ|Reed Organ|Accordion|Harmonica|Tango Accordion|Nylon Guitar|Steel Guitar|Jazz Guitar|Clean Electric Guitar|Muted Guitar|Overdriven Guitar|Distortion Guitar|Guitar Harmonics|Acoustic Bass|Finger Bass|Pick Bass|Fretless Bass|Slap Bass 1|Slap Bass 2|Synth Bass 1|Synth Bass 2|Violin|Viola|Cello|Contrabass|Tremolo Strings|Pizzicato Strings|Orchestral Harp|Timpani|String Ensemble 1|String Ensemble 2|Synth Strings 1|Synth Strings 2|Choir Aahs|Voice Oohs|Synth Choir|Orchestra Hit|Trumpet|Trombone|Tuba|Muted Trumpet|French Horn|Brass Section|Synth Brass 1|Synth Brass 2|Soprano Sax|Alto Sax|Tenor Sax|Baritone Sax|Oboe|English Horn|Bassoon|Clarinet|Piccolo|Flute|Recorder|Pan Flute|Blown Bottle|Shakuhachi|Whistle|Ocarina|Square Lead|Sawtooth Lead|Calliope Lead|Chiff Lead|Charang Lead|Voice Lead|Fifths Lead|Bass + Lead|New Age Pad|Warm Pad|Polysynth Pad|Choir Pad|Bowed Pad|Metallic Pad|Halo Pad|Sweep Pad|FX Rain|FX Soundtrack|FX Crystal|FX Atmosphere|FX Brightness|FX Goblins|FX Echoes|FX Sci-fi|Sitar|Banjo|Shamisen|Koto|Kalimba|Bagpipe|Fiddle|Shanai|Tinkle Bell|Agogo|Steel Drums|Woodblock|Taiko Drum|Melodic Tom|Synth Drum|Reverse Cymbal|Guitar Fret Noise|Breath Noise|Seashore|Bird Tweet|Telephone Ring|Helicopter|Applause|Gunshot""".split("|")
+
+
+def note_name(p: float) -> str:
+    n = int(round(p))
+    return "C C# D D# E F F# G G# A A# B".split()[n % 12] + str(n // 12 - 1)
+
+
+def mmss(sec: float) -> str:
+    return f"{int(sec) // 60}:{int(sec) % 60:02d}"
+
+
+def track_summary(row: dict, notes: np.ndarray, song_sec: float) -> dict:
+    """What the chosen melody track is: instrument, range, share of the song it sounds."""
+    sounding, _ = poly_share(notes)
+    p = notes[:, 2]
+    prog = row.get("program")
+    return {"id": row["id"], "artist": row["artist"], "title": row["title"], "track": row.get("name") or "(unnamed)",
+            "instrument": GM[prog] if prog is not None else "(none set in this track)",
+            "range": f"{note_name(p.min())}-{note_name(p.max())}",
+            "range_5_95": f"{note_name(np.percentile(p, 5))}-{note_name(np.percentile(p, 95))}",
+            "sounding_pct": round(100 * sounding / song_sec) if song_sec else 0,
+            "length": mmss(notes[:, 1].max() - notes[0, 0]),
+            "guess": not GOOD_NAME.search(row.get("name") or "")}
+
+
+def cmd_full_previews(a) -> int:
+    import mido
+
+    rows = {r["id"]: r for r in json.loads(CANDIDATES.read_text(encoding="utf-8"))["songs"] if r["usable"]}
+    ids = sorted(rows) if a.all else a.ids
+    unknown = [i for i in ids if i not in rows]
+    if unknown or not ids:
+        print(f"unknown ids: {unknown}" if unknown else "give --ids or --all")
+        return 1
+    out = PRIV / "previews_full"
+    out.mkdir(parents=True, exist_ok=True)
+    table = []
+    for sid in ids:
+        notes = read_tracks(MELODY / f"{sid}.mid")[0]["notes"]
+        # preview time 0 = first note = time 0 of the reference contour
+        render_preview(notes, out / f"{sid}.wav", seconds=float(notes[:, 1].max() - notes[0, 0]))
+        song_sec = mido.MidiFile(MIDI_ROOT / rows[sid]["source"], clip=True).length
+        table.append(track_summary(rows[sid], notes, song_sec))
+    cols = ("id", "artist", "title", "track", "instrument", "range", "range_5_95", "sounding_pct", "length", "guess")
+    esc = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;")
+    body = "".join("<tr>" + "".join(f"<td>{esc(t[c])}</td>" for c in cols)
+                   + f'<td><audio controls preload="none" src="{t["id"]}.wav"></audio></td></tr>' for t in table)
+    (out / "index.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Full melody previews (private)</title>'
+        "<style>body{font:14px system-ui}td,th{padding:4px 8px;border-bottom:1px solid #8884;text-align:left}</style>"
+        "<table><tr>" + "".join(f"<th>{c}</th>" for c in cols) + "<th>listen</th></tr>" + body + "</table>",
+        encoding="utf-8")
+    (out / "tracks.json").write_text(json.dumps(table, ensure_ascii=False, indent=1), encoding="utf-8")
+    for t in table:
+        print(json.dumps(t, ensure_ascii=True))
+    print(f"-> {out / 'index.html'}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- hummable segments
+SEG_MIN, SEG_MAX = 15.0, 25.0
+
+
+def parse_time(text: str) -> float:
+    m = re.fullmatch(r"\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*", text)
+    if not m:
+        raise ValueError(f"time must be seconds or m:ss, got {text!r}")
+    return 60 * int(m[1] or 0) + float(m[2])
+
+
+def read_segments(path: Path) -> dict[str, tuple[float, float]]:
+    out: dict[str, tuple[float, float]] = {}
+    for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#") or line.lower().startswith("song_id"):
+            continue
+        parts = line.split(",")
+        if len(parts) != 3:
+            raise ValueError(f"line {n}: expected song_id,start,end")
+        sid, start, end = parts[0].strip(), parse_time(parts[1]), parse_time(parts[2])
+        if sid in out:
+            raise ValueError(f"line {n}: {sid} listed twice")
+        if not SEG_MIN <= end - start <= SEG_MAX:
+            raise ValueError(f"line {n}: segment of {sid} is {end - start:g} s, must be {SEG_MIN:g}-{SEG_MAX:g} s")
+        out[sid] = (start, end)
+    return out
+
+
+def cmd_segments(a) -> int:
+    from humtosong import contour
+    from humtosong.service import refset
+
+    try:
+        segs = read_segments(a.list)
+        ref = refset.load(a.source)
+        ids = [s.id for s in ref.songs]
+        unknown = sorted(set(segs) - set(ids))
+        if unknown:
+            raise ValueError(f"not in {a.source}: {unknown[:5]}")
+        missing = [i for i in ids if i not in segs]
+        if missing and not a.allow_partial:
+            raise ValueError(f"{len(missing)} of {len(ids)} songs have no segment. Mixing short and whole-song "
+                             "references skews the ranking; use --allow-partial only if you want that")
+        contours, meta = {}, {}
+        for i, song in enumerate(ref.songs):
+            c = ref.flat[ref.offsets[i]:ref.offsets[i + 1]]
+            if song.id in segs:
+                start, end = (round(t / contour.FRAME) for t in segs[song.id])
+                if end > len(c):
+                    raise ValueError(f"{song.id}: segment ends after the melody ({mmss(len(c) * contour.FRAME)})")
+                c = c[start:end] - np.median(c[start:end])
+            contours[song.id] = c
+            meta[song.id] = {"artist": song.artist, "title": song.title}
+    except (OSError, ValueError) as e:
+        print(f"error: {e}")
+        return 1
+    refset.build(contours, a.out, meta)
+    refset.load(a.out)
+    print(f"{len(segs)} songs cut to a segment, {len(missing)} left whole -> {a.out}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -517,6 +648,16 @@ def main(argv=None) -> int:
     s.add_argument("--ticked", type=Path, default=TICKED)
     s.add_argument("--out", type=Path, default=FINAL)
     s.set_defaults(fn=cmd_finalize)
+    s = sub.add_parser("full-previews")
+    s.add_argument("--ids", nargs="+", default=[])
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_full_previews)
+    s = sub.add_parser("segments")
+    s.add_argument("list", type=Path)
+    s.add_argument("--source", type=Path, default=FINAL)
+    s.add_argument("--out", type=Path, default=ROOT / "data" / "demo_segments")
+    s.add_argument("--allow-partial", action="store_true")
+    s.set_defaults(fn=cmd_segments)
     a = ap.parse_args(argv)
     return a.fn(a)
 

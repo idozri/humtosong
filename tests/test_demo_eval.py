@@ -46,3 +46,23 @@ def test_identical_melodies_are_one_answer():
     assert m.rank(np.array([0.5, 0.1, 0.3]), 0) == 1
     ranks, _ = m.run([melody(1)[:200], np.zeros(0)], [1, 0])
     assert ranks["A"] == [1, None]
+
+
+def test_capped_contour_cuts_only_the_time_beyond_the_cap(tmp_path):
+    import mido
+
+    from humtosong import contour
+
+    mid = mido.MidiFile(ticks_per_beat=480)  # default tempo: 960 ticks per second
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    # 0.25 s note, 5 s rest, then one pitch twice (2 s and 0.25 s)
+    for note, wait, length in ((60, 0, 240), (62, 4800, 1920), (62, 0, 240)):
+        tr.append(mido.Message("note_on", note=note, velocity=80, time=wait))
+        tr.append(mido.Message("note_off", note=note, velocity=0, time=length))
+    path = tmp_path / "x.mid"
+    mid.save(path)
+    np.testing.assert_array_equal(de.capped_contour(path, np.inf), contour.midi_contour(path))
+    c = de.capped_contour(path, 0.5)
+    assert abs(len(c) * 0.05 - (0.5 + 0.5 + 0.25)) <= 0.05  # both notes of the repeated pitch stay
+    assert (c == c.max()).sum() > (c == c.min()).sum()

@@ -297,3 +297,25 @@ A reproduces the logged frozen-v1 VALID row.
 - Wrong answers are spread out: 22 different Top-1 winners over 30 hums. Median cost of the winner 0.63, of the true song 0.78.
 - In the median demo reference, 28% of the time is one pitch lasting over 3 s (30% for the hummed songs). `midi_contour` holds a note until the next onset, so instrumental breaks and rests probably become long flat stretches. Whether this hurts matching is **not tested**.
 - Other untested candidates for the cause: wrong melody track per song, and the hum itself (pitch accuracy, tempo, part sung differing from the MIDI).
+
+## 2026-11-29 Held reference notes capped at 0.5 s (one run; not adopted)
+Code: `scripts/demo_eval.py heldnote`. Reference side only: per note, time beyond 0.5 s until the next onset is cut from the timeline (queries unchanged, ±4, subsequence DTW, same answer classes as uncapped). The cap was fixed before the run. With the cap off, the code reproduces every stored reference exactly. Median reference length: demo 209 -> 114 s, HumTrans 12.6 -> 9.5 s.
+| Set | Refs | Top-1 | Top-5 | Top-10 | MRR | Match ms (median) |
+|---|---|---|---|---|---|---|
+| own hums (n=30) | full | 0.133 | 0.200 | 0.300 | 0.177 | 90 |
+| own hums (n=30) | capped | 0.133 | 0.200 | 0.300 | 0.184 | 48 |
+| VALID (n=765) | full | 0.837 | 0.882 | 0.897 | 0.858 | 57 |
+| VALID (n=765) | capped | 0.831 | 0.882 | 0.897 | 0.855 | 42 |
+- Capped minus full, MRR, 95% CI over songs: own hums +0.008 [-0.047, +0.070]; VALID -0.003 [-0.010, +0.005]. No measurable gain. Not adopted; no further variants tried on these 30 hums.
+
+**Pitch extraction is not deterministic.** `torchcrepe` adds random dither in `convert.bins_to_cents`. Repeated calls on one decoded recording (8 hums checked): identical periodicity, f0 differs by up to 5 Hz, query contour by up to 0.35 semitones. So the "full" hum row above (Top-5 6/30, MRR 0.177) differs from candidate A in the previous entry (7/30, 0.191) with the same files and references. Both sides of each comparison share one extraction. VALID/TEST use cached pitch, so their numbers reproduce, but are one draw; the live service gives a new draw per request. Not changed.
+
+## 2026-11-29 Two undecodable hum recordings
+- Both files are 110 bytes: a WebM/EBML header followed by zeros, no audio. The 30 other takes from the same recorder and codec decode.
+- Reproduced in headless Chrome with a fake microphone: `MediaRecorder` stopped 0-20 ms after `start()` produces a byte-identical 110-byte file; at 50 ms and later it does not. Most likely an immediate stop (the Record button turns into Stop in place, so a double click would do it). A microphone delivering no samples was not ruled out.
+- Not a decoder or service bug: the service correctly rejects such audio (422 `undecodable_audio`). The recording page and the demo page accept and send an empty take; not changed.
+
+## 2026-11-29 Full-length previews and segment-reference builder (tooling; not run for accuracy)
+- `scripts/demo_private.py full-previews --ids ...|--all`: whole-melody WAV, track name, instrument, range, share of song sounding, in `data/private/previews_full/`. Rendered for the 8 songs with the worst best-rank in the first own-hum run (candidate A).
+- `scripts/demo_private.py segments <csv>`: cuts each reference to a listed 15-25 s segment into `data/demo_segments/`; refuses a partial list unless `--allow-partial`. Tested on synthetic data only; not run on the demo set.
+- Before scoring that variant: segments picked knowing which parts were hummed would favour the existing 30 hums, so it needs new hums.

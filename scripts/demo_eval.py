@@ -3,6 +3,7 @@
   python scripts/demo_eval.py excerpts   # perfect-pitch 10 s excerpts of the demo references
   python scripts/demo_eval.py hums       # own-voice recordings in data/demo_hums
   python scripts/demo_eval.py valid      # HumTrans VALID vs the 1,000 references (TEST is never read)
+  python scripts/demo_eval.py heldnote   # candidate A with held reference notes capped at 0.5 s
 
 All candidates use subsequence DTW and the frozen-v1 query voicing; only the
 representation and the key search differ:
@@ -36,6 +37,7 @@ SHIFTS_4 = np.asarray(FIX2["shifts"], dtype=np.float64)
 SHIFTS_12 = np.arange(-12.0, 13.0)
 NO_SHIFT = np.zeros(1)
 NAMES = ("A", "B", "C", "D")
+HELD_CAP = 0.5  # s; fixed before the run, not tuned
 
 
 def windows(c: np.ndarray, win: int = WIN, hop: int = HOP) -> list[np.ndarray]:
@@ -53,6 +55,33 @@ def windows(c: np.ndarray, win: int = WIN, hop: int = HOP) -> list[np.ndarray]:
 def intervals(c: np.ndarray) -> np.ndarray:
     """Pitch differences between consecutive frames: unchanged by transposition."""
     return np.diff(c)
+
+
+def capped_contour(path, cap: float, frame: float = contour.FRAME) -> np.ndarray:
+    """contour.midi_contour, but no note is held longer than `cap` seconds: the time
+    beyond the cap is cut out of the timeline. Applied per note, so repeated notes of
+    one pitch each keep up to `cap`. cap=inf gives midi_contour exactly."""
+    import mido
+
+    t, active, notes = 0.0, {}, []
+    for msg in mido.MidiFile(path):
+        t += msg.time
+        if msg.type == "note_on" and msg.velocity > 0:
+            active[msg.note] = t
+        elif msg.type in ("note_off", "note_on") and msg.note in active:
+            notes.append((active.pop(msg.note), t, msg.note))
+    notes.sort()
+    if not notes:
+        return np.zeros(0, dtype=np.float32)
+    onsets = np.array([n[0] for n in notes])
+    pitches = np.array([n[2] for n in notes], dtype=float)
+    end = max(n[1] for n in notes)
+    held = np.diff(np.append(onsets, end))                      # until the next onset
+    removed = np.concatenate([[0.0], np.cumsum(np.maximum(held - cap, 0.0))])
+    new_onsets = onsets - removed[:-1]
+    grid = np.arange(new_onsets[0], end - removed[-1], frame)
+    out = pitches[np.clip(np.searchsorted(new_onsets, grid, side="right") - 1, 0, None)]
+    return (out - np.median(out)).astype(np.float32)
 
 
 def _pack(conts):
@@ -89,15 +118,15 @@ class Matcher:
         np.minimum.at(ccost, self.cls, cost)
         return int(1 + (ccost < ccost[self.cls[truth]]).sum())
 
-    def run(self, queries: list[np.ndarray], truths: list[int]):
+    def run(self, queries: list[np.ndarray], truths: list[int], names=NAMES):
         """-> ({name: ranks}, {name: match ms per query}). An empty query is a miss."""
         warm = np.linspace(-1, 1, 40)
-        for name in NAMES:
+        for name in names:
             self.cost(name, warm)  # numba compile / thread start, not timed
-        ranks = {n: [] for n in NAMES}
-        ms = {n: [] for n in NAMES}
+        ranks = {n: [] for n in names}
+        ms = {n: [] for n in names}
         for q, t in zip(queries, truths):
-            for n in NAMES:
+            for n in names:
                 if len(q) < 2:
                     ranks[n].append(None)
                     continue
@@ -149,12 +178,11 @@ def excerpts(seed: int = 0) -> None:
         save(f"excerpts_{where}", {"ids": ids, "ranks": ranks})
 
 
-def hums() -> None:
+def hum_queries():
+    """-> (query contours, used rows, excluded rows) from data/demo_hums."""
     from humtosong.service.engine import Engine, ServiceError
     from humtosong.service.settings import Settings
 
-    ids, conts = demo_refs()
-    index = {s: i for i, s in enumerate(ids)}
     d = DATA / "demo_hums"
     rows = [json.loads(x) for x in (d / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
     decoder = Engine(Settings.from_env())  # decode() only; no reference set is loaded
@@ -173,6 +201,13 @@ def hums() -> None:
         used.append({"file": r["file"], "song": r["song_id"], "part": r["part"],
                      "audio_sec": round(len(wav) / pitch.SR, 2),
                      "voiced_sec": round(len(queries[-1]) * contour.FRAME, 2)})
+    return queries, used, excluded
+
+
+def hums() -> None:
+    ids, conts = demo_refs()
+    index = {s: i for i, s in enumerate(ids)}
+    queries, used, excluded = hum_queries()
     print(f"{len(used)} hums scored, {len(excluded)} excluded")
     for e in excluded:
         print(f"  excluded {e['file']}: {e['reason']}")
@@ -194,6 +229,55 @@ def hums() -> None:
     save("hums", {"used": used, "excluded": excluded, "ranks": ranks})
 
 
+def _compare(title, m_full, m_cap, queries, truths, groups):
+    full, ms_full = m_full.run(queries, truths, names=("A",))
+    cap, ms_cap = m_cap.run(queries, truths, names=("A",))
+    print(f"\n== {title}: n={len(truths)}")
+    print("refs     Top-1  Top-5  Top-10  MRR    match ms (median)")
+    for label, r, t in (("full", full["A"], ms_full["A"]), ("capped", cap["A"], ms_cap["A"])):
+        x = ev.metrics_from_ranks(r)
+        print(f"{label:7s}  {x['top1']:.3f}  {x['top5']:.3f}  {x['top10']:.3f}   {x['mrr']:.3f}  {np.median(t):.0f}")
+    d = ev.bootstrap_paired(cap["A"], full["A"], groups)
+    print("capped-full  " + "  ".join(f"{k} {p:+.3f} [{lo:+.3f}, {hi:+.3f}]" for k, (p, lo, hi) in d.items()))
+    return full["A"], cap["A"]
+
+
+def heldnote() -> None:
+    ids, stored = demo_refs()
+    midis = [DATA / "private" / "melody_midi" / f"{i}.mid" for i in ids]
+    for path, c in zip(midis, stored):  # the MIDI must be the source of the stored reference
+        assert np.array_equal(capped_contour(path, np.inf), c.astype(np.float32)), path.name
+    capped = [capped_contour(p, HELD_CAP) for p in midis]
+    print(f"demo references: median length {np.median([len(c) for c in stored]) * contour.FRAME:.0f} s -> "
+          f"{np.median([len(c) for c in capped]) * contour.FRAME:.0f} s with notes capped at {HELD_CAP} s")
+    m_full, m_cap = Matcher(stored), Matcher(capped)
+    m_cap.cls = m_full.cls  # same set of answers as the uncapped references
+    queries, used, excluded = hum_queries()
+    songs = [u["song"] for u in used]
+    index = {s: i for i, s in enumerate(ids)}
+    full, cap = _compare("own hums", m_full, m_cap, queries, [index[s] for s in songs], songs)
+    print("\nsong        part    full  capped")
+    for u, a, b in zip(used, full, cap):
+        print(f"{u['song']:11s} {u['part']:7s} {a or '-':>4}  {b or '-':>6}")
+    save("heldnote_hums", {"used": used, "excluded": excluded, "full": full, "capped": cap})
+
+    vsongs, _, _, vstored = load_references()
+    paths = json.loads((DATA / "reference_set.json").read_text())
+    for s, c in zip(vsongs, vstored):
+        assert np.array_equal(capped_contour(DATA / paths[s], np.inf), c), s
+    vcapped = [capped_contour(DATA / paths[s], HELD_CAP) for s in vsongs]
+    print(f"\nHumTrans references: median length {np.median([len(c) for c in vstored]) * contour.FRAME:.1f} s -> "
+          f"{np.median([len(c) for c in vcapped]) * contour.FRAME:.1f} s")
+    m_full, m_cap = Matcher(vstored), Matcher(vcapped)
+    m_cap.cls = m_full.cls
+    vindex = {s: i for i, s in enumerate(vsongs)}
+    stems = pitch.split_stems("VALID")
+    vq = [contour.query_contour(*pitch.load_pitch(s, "tiny"), thr=BASE["thr"], min_run=BASE["min_run"]) for s in stems]
+    truths = [vindex[parse_id(s).song] for s in stems]
+    full, cap = _compare("HumTrans VALID", m_full, m_cap, vq, truths, [int(m_full.cls[t]) for t in truths])
+    save("heldnote_valid", {"stems": stems, "full": full, "capped": cap})
+
+
 def valid() -> None:
     songs, _, _, conts = load_references()
     index = {s: i for i, s in enumerate(songs)}
@@ -212,9 +296,9 @@ def valid() -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["excerpts", "hums", "valid"])
+    ap.add_argument("mode", choices=["excerpts", "hums", "valid", "heldnote"])
     a = ap.parse_args(argv)
-    {"excerpts": excerpts, "hums": hums, "valid": valid}[a.mode]()
+    {"excerpts": excerpts, "hums": hums, "valid": valid, "heldnote": heldnote}[a.mode]()
     return 0
 
 

@@ -37,3 +37,33 @@ def test_poly_share():
     assert dp.poly_share(mono)[1] == 0.0
     over = np.array([[0.0, 2.0, 60], [1.0, 2.0, 64]])
     assert abs(dp.poly_share(over)[1] - 0.5) < 1e-9
+
+
+def test_segment_list_parsing_and_limits(tmp_path):
+    import pytest
+
+    f = tmp_path / "segments.csv"
+    f.write_text("song_id,start,end\n# a comment\nL0001_0001,1:05,1:25\nL0002_0001,10,32.5\n", encoding="utf-8")
+    assert dp.read_segments(f) == {"L0001_0001": (65.0, 85.0), "L0002_0001": (10.0, 32.5)}
+    for bad in ("L0001_0001,0,10\n", "L0001_0001,0,40\n", "L0001_0001,0,20\nL0001_0001,30,50\n", "L0001_0001,x,20\n"):
+        f.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            dp.read_segments(f)
+
+
+def test_segments_cut_the_listed_part_and_refuse_a_partial_list(tmp_path):
+    from humtosong.service import refset
+
+    long = np.concatenate([np.zeros(400), np.full(400, 5.0), np.zeros(400)])
+    refset.build({"L0001_0001": long, "L0002_0001": long[::-1] + 1}, tmp_path / "src",
+                 {i: {"artist": "A", "title": i} for i in ("L0001_0001", "L0002_0001")})
+    csv, out = tmp_path / "s.csv", tmp_path / "out"
+    args = ["segments", str(csv), "--source", str(tmp_path / "src"), "--out", str(out)]
+    csv.write_text("L0001_0001,20,40\n", encoding="utf-8")
+    assert dp.main(args) == 1 and not out.exists()
+    assert dp.main(args + ["--allow-partial"]) == 0
+    ref = refset.load(out)
+    assert np.diff(ref.offsets).tolist() == [400, 1200]
+    assert np.all(ref.flat[:400] == 0)  # the 5-semitone block, re-centred
+    csv.write_text("L0001_0001,50,70\n", encoding="utf-8")
+    assert dp.main(args + ["--allow-partial"]) == 1  # past the end of the melody
