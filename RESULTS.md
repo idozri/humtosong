@@ -249,3 +249,14 @@ Code: `scripts/demo_private.py` (`extract | select | serve | finalize`), tests `
 - **Listening page:** local `http.server` on 127.0.0.1 only (Host check, JSON-only POST, id whitelist), serves just the page and `previews/L*.wav` (25 s plain synth rendering of the extracted melody, 16 kHz); ticks saved to `data/private/ticked.json`. `finalize` writes `data/demo_private/{manifest.json,contours.npz}` (artist, title, source file per song) and loads them back with the service's own `refset.load`. Tested with a 3-song fake tick written to a scratch directory (not to `data/demo_private/`); the real tick step is the user's.
 - **VALID reproduction check** (`python -m humtosong.experiments crops --config fix2`, cached pitch): subseq full/12/8/5 s Top-1 0.837/0.850/0.827/0.669, full-seq DTW 0.865/0.585/0.230/0.013, i.e. identical to the frozen-v1 record above; all 25 pre-existing `data/results/VALID_*.json` are byte-identical (md5) after the run. (The default `--config both` run also executed once by mistake and created extra `VALID_crops_both_*` files; it is a different configuration and its numbers, e.g. subseq 12 s 0.800, are not the frozen ones.)
 - **Not done / not tested:** accuracy of the demo set (no hum recordings of these songs exist yet; this set has no ground-truth evaluation), the melody choice per song, Docker with this set (by design it is never mounted there).
+
+## 2026-11-29 Private demo set: self-retrieval with perfect pitch (diagnostic; nothing changed)
+150 songs, whole-song references (median 209 s, 60-467 s). Query = an exact 10 s excerpt of the song's own reference contour, median-centred like a real query; frozen subsequence DTW. This is a best case with no singing or pitch-tracking error (n=150, one excerpt per song; not a hum benchmark).
+| Excerpt | Key shifts | Top-1 | Top-5 | MRR |
+|---|---|---|---|---|
+| first 10 s | ±4 (frozen-v1) | 0.793 | 0.813 | 0.808 |
+| first 10 s | ±12 | 1.000 | 1.000 | 1.000 |
+| random 10 s | ±4 (frozen-v1) | 0.867 | 0.887 | 0.879 |
+| random 10 s | ±12 | 0.987 | 0.993 | 0.988 |
+- Cause: queries are centred on the excerpt's median, references on the whole song's median; 18-22% of excerpts are more than 4.5 semitones apart, outside the ±4 search. HumTrans references are short segments, so frozen-v1 was never exposed to this.
+- Not measured: real hums on this set, the effect of ±12 on false matches with noisy queries, match latency with ±12, and the alternative of cutting references into short overlapping segments. No config changed.
