@@ -265,3 +265,35 @@ Code: `scripts/demo_private.py` (`extract | select | serve | finalize`), tests `
 Code: `scripts/record_hums.py` (loopback-only page over the 150 demo songs), tests `tests/test_record_hums.py`. Run `python scripts/record_hums.py`, open http://127.0.0.1:8766/. Recorder settings are copied from the demo page (test checks they stay identical); up to 10 s, saved as received (no transcoding) to gitignored `data/demo_hums/` as `<song_id>__<timestamp>__<part>.<ext>` plus one line in `manifest.jsonl` (file, song_id, artist, title, date, part). The counter ignores manifest lines whose audio file was deleted. `.gitignore` now also excludes webm/ogg/mp4/m4a.
 - Checked in headless Chrome with a fake microphone against a scratch data directory: auto-stop take decoded to 9.96 s opus, manual stop 2.46 s, counter 2 hums / 1 song, no JS errors. Not checked: a real microphone.
 - No test-set hums recorded yet. Before evaluating them, note the key-search finding in the self-retrieval entry above.
+
+## 2026-11-29 Demo set: four matching candidates on own hums (negative result; frozen-v1 kept)
+Code: `scripts/demo_eval.py excerpts|hums|valid`, tests `tests/test_demo_eval.py`. Per-query ranks in `data/results/demo_eval_*.json` (gitignored). Candidates were fixed before any hum was scored; all use subsequence DTW and base voicing. **A** whole song, ±4 (frozen-v1). **B** whole song, ±12. **C** 20 s reference windows every 5 s, each median-centred, ±4. **D** frame-to-frame pitch differences on both sides, no key search. Window/hop were not tuned. TEST not read.
+
+**Own hums** (150 songs; 32 takes, 2 excluded as undecodable 110-byte files, so n=30 of 26 songs)
+| Cand | Top-1 | Top-5 | Top-10 | MRR | Match ms (median) | MRR minus A, 95% CI over songs |
+|---|---|---|---|---|---|---|
+| A | 0.133 | 0.233 | 0.300 | 0.191 | 91 | - |
+| B | 0.133 | 0.267 | 0.333 | 0.202 | 241 | +0.011 [-0.048, +0.091] |
+| C | 0.133 | 0.267 | 0.333 | 0.202 | 283 | +0.011 [-0.048, +0.091] |
+| D | 0.033 | 0.133 | 0.133 | 0.079 | 11 | -0.112 [-0.239, -0.003] |
+
+**Perfect-pitch 10 s excerpts** (n=150; Top-1 first / random): A 0.793 / 0.867, B 1.000 / 0.987, C 0.940 / 0.953, D 1.000 / 1.000. A reproduces the earlier self-retrieval entry.
+
+**HumTrans VALID** (765 queries, 1,000 references)
+| Cand | Top-1 | Top-5 | Top-10 | MRR | Match ms (median) |
+|---|---|---|---|---|---|
+| A | 0.837 | 0.882 | 0.897 | 0.858 | 58 |
+| B | 0.837 | 0.880 | 0.895 | 0.857 | 151 |
+| C | 0.830 | 0.877 | 0.890 | 0.851 | 65 |
+| D | 0.112 | 0.216 | 0.277 | 0.169 | 7 |
+A reproduces the logged frozen-v1 VALID row.
+
+**Decision:** no candidate beats A on real hums, so the service is unchanged (plan step 5 skipped).
+- The key-range problem seen on perfect excerpts is real but is **not** what limits real hums: B and C remove it and Top-1 stays 4/30.
+- D is perfect on clean excerpts and fails on sung queries (VALID and own hums). Frame differences as built here are not usable; note-level intervals were not tried.
+- Limits: one hummer, one session, 30 hums (one hum = 3.3 points of Top-1). Whether each extracted melody track is the tune the hummer sang was not verified per song.
+
+**Follow-up look (read-only, nothing changed), hypotheses only**
+- Wrong answers are spread out: 22 different Top-1 winners over 30 hums. Median cost of the winner 0.63, of the true song 0.78.
+- In the median demo reference, 28% of the time is one pitch lasting over 3 s (30% for the hummed songs). `midi_contour` holds a note until the next onset, so instrumental breaks and rests probably become long flat stretches. Whether this hurts matching is **not tested**.
+- Other untested candidates for the cause: wrong melody track per song, and the hum itself (pitch accuracy, tempo, part sung differing from the MIDI).
