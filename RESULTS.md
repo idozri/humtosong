@@ -319,3 +319,19 @@ Code: `scripts/demo_eval.py heldnote`. Reference side only: per note, time beyon
 - `scripts/demo_private.py full-previews --ids ...|--all`: whole-melody WAV, track name, instrument, range, share of song sounding, in `data/private/previews_full/`. Rendered for the 8 songs with the worst best-rank in the first own-hum run (candidate A).
 - `scripts/demo_private.py segments <csv>`: cuts each reference to a listed 15-25 s segment into `data/demo_segments/`; refuses a partial list unless `--allow-partial`. Tested on synthetic data only; not run on the demo set.
 - Before scoring that variant: segments picked knowing which parts were hummed would favour the existing 30 hums, so it needs new hums.
+
+## 2026-11-29 Own hums: per-hum feature table (descriptive; no matching or tuning change)
+Code: `scripts/hum_table.py`. Table with song names: `data/results/hum_table.{md,csv}` (gitignored). Ranks are the stored candidate-A ranks from the four-candidate run, not re-ranked. Features other than rank come from a new pitch extraction (numpy seed 0). **Small sample, clues only:** rank 1-2 = 5 hums (5 songs), rank 50+ = 15 hums (14 songs), 10 in between left out; one hummer; ten features compared, no significance test.
+| Feature (median) | rank 1-2 | rank 50+ | AUC (0.5 = none) |
+|---|---|---|---|
+| voiced share of recording | 77% | 58% | 0.07 |
+| melody track sounding share of song | 63% | 48% | 0.19 |
+| voiced seconds | 9.25 | 7.75 | 0.23 |
+| repeats of aligned-length windows, song median | 2 | 6 | 0.85 |
+| repeats of fixed 8 s windows, song median | 2 | 3 | 0.73 |
+| repeats of the aligned stretch | 2 | 4 | 0.67 |
+| melody range, semitones | 17 | 15 | 0.35 |
+| pitch wobble, semitones (n=14 in 50+) | 0.34 | 0.29 | 0.56 |
+- AUC = chance that a random 50+ hum has a higher value than a random 1-2 hum.
+- The hummed section is not annotated. It was estimated by aligning each hum inside its true song; those stretches are 1.0-21.2 s long and are unreliable when the rank is poor. Short stretches repeat more, which inflates the first and third repeat rows. The fixed 8 s row was added after seeing the first output, as a check on this.
+- Four songs hummed twice got different ranks against the same reference (1/26, 25/115, 29/134, 52/86), so reference properties alone do not decide the rank.
