@@ -405,3 +405,8 @@ Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
 - This relaxes the earlier "local only" rule, at the author's request: the song list, results and (with `--segments`) reference audio are reachable by anyone who has the link and the password.
 - `eval.py` not re-run: matching is unchanged. Checked with tests that send an ngrok Host header; not tried through a real tunnel.
 - Later the same day, at the author's request: `--public` on `record_hums.py` and on `demo_private.py serve` (selection page) drops the host check and the password. Anyone with the tunnel URL can listen to the previews and change the selection or add takes. Default behaviour unchanged; matching unchanged.
+
+## 2026-12-01 Segment sets built (before any new hum; nothing scored)
+- 23 songs selected; 2 use a replaced melody track; none left marked wrong or without a segment. Segment length 15.7-25.0 s (median 21.0 s). Song names are not logged.
+- Built: A = 150 songs, B = 23 whole songs, C = 23 segments, plus A0 (the 150 before the two replacements). `segment_eval.py check` loads them consistently; 0 of 46 takes recorded.
+- Chance Top-1/5/10: 23 songs 4.3% / 21.7% / 43.5%; 150 songs 0.7% / 3.3% / 6.7%.
