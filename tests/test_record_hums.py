@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).parents[1]
@@ -128,3 +129,37 @@ def test_failing_analysis_still_saves_the_take(store):
 def test_recordings_are_gitignored():
     for path in ("data/demo_hums/a.webm", "data/demo_hums/manifest.jsonl", "a.webm", "a.ogg", "a.mp4"):
         assert subprocess.run(["git", "check-ignore", "-q", path], cwd=ROOT).returncode == 0, path
+
+
+def test_segment_mode_is_blind_separate_and_records_the_segment(tmp_path):
+    data = tmp_path / "data"
+    (data / "demo_segments").mkdir(parents=True)
+    (data / "demo_segments" / "manifest.json").write_text(
+        json.dumps({"songs": [{"id": SID, "artist": "A", "title": "T"}]}), encoding="utf-8")
+    (data / "demo_segments_selection.json").write_text(json.dumps(
+        {"songs": {SID: {"start": 5.0, "end": 25.0, "source": "x.mid", "track": 1}}, "changed_tracks": []}), encoding="utf-8")
+    melody = data / "private" / "melody_midi"
+    melody.mkdir(parents=True)
+    rh.diagnose_hum.dp.write_midi(np.array([[i * 0.5, i * 0.5 + 0.4, 60 + i % 5] for i in range(80)]), melody / f"{SID}.mid")
+    with pytest.raises(ValueError, match="blind"):
+        rh.Store(data, judge=lambda *a: None, segments=True)
+
+    shares = iter([0.8, ValueError("unreadable")])
+
+    def analyze(_):
+        x = next(shares)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    store = rh.Store(data, analyze=analyze, segments=True)
+    row = store.save(SID, "chorus", "hum", "audio/webm", b"x", listened=True)
+    assert (row["seg_start"], row["seg_end"], row["track"], row["listened"]) == (5.0, 25.0, 1, True)
+    assert row["report"] is None and "true_rank" not in row
+    assert store.out.name == "demo_hums_segments" and not store.results.exists() and not (data / "demo_hums").exists()
+    store.save(SID, "chorus", "hum", "audio/webm", b"y")      # unreadable: kept, but does not count
+    assert store.state()["per_song"] == {SID: 1}
+    wav = store.segment_wav(SID)
+    assert wav[:4] == b"RIFF" and len(wav) == pytest.approx(20 * 16000 * 2, rel=0.03)
+    with pytest.raises(ValueError):
+        store.segment_wav("L9999_0001")

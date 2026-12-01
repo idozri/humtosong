@@ -1,6 +1,13 @@
 """Local recording tool for the own-voice test set. Loopback only, never part of the service.
 
   uv run python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
+  uv run python scripts/record_hums.py --segments         new takes for the segment comparison
+
+--segments lists only the songs of data/demo_segments_selection.json (built by
+`demo_private.py segments`), asks for 2 takes per song and saves to data/demo_hums_segments/.
+It is BLIND: takes are not judged, no rank or diagnosis is shown, no results.csv is written.
+Each manifest line also holds the segment (seg_start, seg_end, source, track) and `listened`
+(the segment was played on this page just before the take).
 
 Reads the song list from data/demo_private/manifest.json (only id, artist, title).
 Writes only under data/demo_hums/ (gitignored, dockerignored):
@@ -24,6 +31,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,20 +50,33 @@ PARTS = ("chorus", "verse", "other")
 STYLES = ("hum", "la", "na")
 EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4"}   # what the demo recorder can produce
 MAX_BYTES = 10 * 1024 * 1024
+TAKES_PER_SONG = 2      # segment mode
 
 
 class Store:
     """Song list and recordings under one data directory. `data` is only changed by tests."""
 
-    def __init__(self, data: Path = DATA, analyze=None, judge=None):
+    def __init__(self, data: Path = DATA, analyze=None, judge=None, segments: bool = False):
+        if segments and judge is not None:
+            raise ValueError("segment takes are recorded blind: no judge")
         self.analyze = analyze   # audio bytes -> voiced share; None = do not analyse
         self.judge = judge       # (audio bytes, song id) -> (flat result, report); None = do not judge
+        self.segments = segments
         self.data = data.resolve()
-        self.out = self.data / "demo_hums"
+        self.out = self.data / ("demo_hums_segments" if segments else "demo_hums")
         self.manifest = self.out / "manifest.jsonl"
         self.results = self.out / "results.csv"
-        man = json.loads((self.data / "demo_private" / "manifest.json").read_text(encoding="utf-8"))
+        refdir = self.data / ("demo_segments" if segments else "demo_private")
+        man = json.loads((refdir / "manifest.json").read_text(encoding="utf-8"))
         self.songs = {s["id"]: {"id": s["id"], "artist": s["artist"], "title": s["title"]} for s in man["songs"]}
+        self.protocol, self.changed = {}, set()
+        if segments:
+            snap = json.loads((self.data / "demo_segments_selection.json").read_text(encoding="utf-8"))
+            self.protocol, self.changed = snap["songs"], set(snap["changed_tracks"])
+            if set(self.protocol) != set(self.songs):
+                raise ValueError("demo_segments and its selection snapshot differ: rebuild with `demo_private.py segments`")
+            for sid, song in self.songs.items():
+                song.update(start=self.protocol[sid]["start"], end=self.protocol[sid]["end"])
         bad = [i for i in self.songs if not re.fullmatch(r"[A-Za-z0-9_-]+", i)]
         if bad:
             raise ValueError(f"song ids unusable in a file name: {bad[:5]}")
@@ -84,6 +105,8 @@ class Store:
     def state(self) -> dict:
         per_song: dict[str, int] = {}
         for r in self.recordings():
+            if self.segments and r.get("voiced_share") is None:
+                continue   # unreadable take: it does not count towards the 2 takes
             per_song[r["song_id"]] = per_song.get(r["song_id"], 0) + 1
         return {"hums": sum(per_song.values()), "songs_hummed": len(per_song), "per_song": per_song}
 
@@ -105,7 +128,25 @@ class Store:
             print(f"warning: could not judge the take: {e}", file=sys.stderr)
             return {"judge_error": str(e)[:200]}, None
 
-    def save(self, song_id: str, part: str, style: str, mime: str, audio: bytes) -> dict:
+    def segment_wav(self, song_id: str) -> bytes:
+        """The chosen segment of the chosen melody, as plain synth tones."""
+        if song_id not in self.protocol:
+            raise ValueError("unknown song id")
+        dp = diagnose_hum.dp
+        folder = "melody_alt" if song_id in self.changed else "melody_midi"
+        notes = dp.read_tracks(self.data / "private" / folder / f"{song_id}.mid")[0]["notes"]
+        start, end = self.protocol[song_id]["start"], self.protocol[song_id]["end"]
+        notes = notes - [notes[0, 0], notes[0, 0], 0]           # time 0 = first note, as on the selection page
+        notes = notes[(notes[:, 1] > start) & (notes[:, 0] < end)]
+        if not len(notes):
+            raise ValueError("the segment has no notes")
+        notes[:, 0] = notes[:, 0].clip(min=start)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "segment.wav"
+            dp.render_preview(notes, path, seconds=end - float(notes[0, 0]))
+            return path.read_bytes()
+
+    def save(self, song_id: str, part: str, style: str, mime: str, audio: bytes, listened: bool = False) -> dict:
         """The file name is built from whitelisted values only; nothing from the client is used as a path."""
         if song_id not in self.songs:
             raise ValueError("unknown song id")
@@ -129,6 +170,10 @@ class Store:
             row = {"file": name, "song_id": song_id, "artist": song["artist"], "title": song["title"],
                    "date": now.isoformat(timespec="seconds"), "part": part, "style": style,
                    "voiced_share": None if self.judge else self._share(audio)}
+            if self.segments:
+                p = self.protocol[song_id]
+                row.update(seg_start=p["start"], seg_end=p["end"], source=p["source"], track=p["track"],
+                           listened=listened)
             report = None
             if self.judge is not None:
                 flat, report = self._judged(audio, song_id)
@@ -196,6 +241,7 @@ li button.on{background:var(--sel);border-color:var(--acc)}
     </fieldset>
     <button id="btn" disabled>Record</button>
   </div>
+  <div class="row" id="seg" hidden><button id="listen" type="button">Listen to the segment</button><span id="segtimes"></span></div>
   <div id="status" aria-live="polite"></div>
   <div id="err" role="alert"></div>
 </header>
@@ -207,6 +253,7 @@ li button.on{background:var(--sel);border-color:var(--acc)}
 <script>
 const SECONDS = 10;
 const $ = id => document.getElementById(id);
+let takes = 0, heard = false, player = null;   // takes > 0: segment mode
 let songs = [], perSong = {}, selected = null, recorder = null, chunks = [], timer = null, stream = null, busy = false;
 
 function pickMime() {
@@ -223,6 +270,7 @@ function controls() {
   $("btn").disabled = !recording() && (busy || !selected || !part() || !style());
   $("parts").disabled = busy;
   $("styles").disabled = busy;
+  $("listen").disabled = busy;
   document.querySelectorAll("#list button").forEach(b => b.disabled = busy);
 }
 function render() {
@@ -233,7 +281,7 @@ function render() {
     const t = document.createElement("span"), n = document.createElement("span");
     t.textContent = name(s);
     n.className = "n";
-    n.textContent = perSong[s.id] ? perSong[s.id] + " recorded" : "";
+    n.textContent = takes ? (perSong[s.id] || 0) + " of " + takes + " takes" : perSong[s.id] ? perSong[s.id] + " recorded" : "";
     b.type = "button";
     b.classList.toggle("on", !!selected && selected.id === s.id);
     b.append(t, n);
@@ -245,14 +293,32 @@ function render() {
 }
 function select(s) {
   if (!selected || selected.id !== s.id) document.querySelectorAll("input[name=part]").forEach(r => r.checked = false);
+  if (takes && (!selected || selected.id !== s.id)) { stopPlayer(); heard = false; }
   selected = s;
+  if (takes) {
+    const t = x => Math.floor(x / 60) + ":" + (x % 60).toFixed(1).padStart(4, "0");
+    $("seg").hidden = false;
+    $("segtimes").textContent = "Segment " + t(s.start) + " to " + t(s.end);
+  }
   $("picked").textContent = "Selected: " + name(s);
   $("status").textContent = "Choose the part and style, then record.";
   $("err").textContent = "";
   render();
 }
+function stopPlayer() { if (player) player.pause(); player = null; }
+$("listen").onclick = () => {
+  stopPlayer();
+  player = new Audio("/api/segment.wav?song_id=" + selected.id);
+  heard = true;
+  player.play().catch(e => { $("err").textContent = "Cannot play: " + e.message; });
+};
 function showState(j) {
   perSong = j.per_song;
+  if (takes) {
+    const done = songs.reduce((n, s) => n + Math.min(perSong[s.id] || 0, takes), 0);
+    $("counter").textContent = done + " of " + takes * songs.length + " takes recorded, " + songs.length + " songs (blind: no ranks shown)";
+    return;
+  }
   $("counter").textContent = j.hums + " hum" + (j.hums === 1 ? "" : "s") + " recorded, " +
     j.songs_hummed + " different song" + (j.songs_hummed === 1 ? "" : "s");
 }
@@ -264,6 +330,7 @@ async function api(url, options) {
 }
 async function start() {
   $("err").textContent = "";
+  stopPlayer();
   busy = true; controls();
   const song = selected, which = part(), how = style();
   try {
@@ -363,16 +430,17 @@ async function save(song, which, how) {
   $("status").textContent = "Saving...";
   const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
   try {
-    const j = await api("/api/hums?" + new URLSearchParams({ song_id: song.id, part: which, style: how }),
+    const j = await api("/api/hums?" + new URLSearchParams({ song_id: song.id, part: which, style: how, listened: heard ? 1 : 0 }),
       { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
     showState(j);
+    heard = false;
     const v = j.saved.voiced_share;
     const voiced = v === null ? "voiced share unavailable" : "voiced " + Math.round(100 * v) + "%";
     $("status").textContent = "Saved, " + voiced + "." + (j.tip ? " " + j.tip : "");
     verdict(j.saved);
     window.scrollTo(0, 0);   // the verdict is just under the header, not inside it (it can be long)
     const li = document.createElement("li");
-    li.textContent = name(song) + " · " + which + " · " + how + " · " + voiced + " · " + rankText(j.saved.report);
+    li.textContent = name(song) + " · " + which + " · " + how + " · " + voiced + (takes ? "" : " · " + rankText(j.saved.report));
     $("takes").prepend(li);
   } catch (e) {
     $("status").textContent = "";
@@ -386,7 +454,7 @@ $("filter").oninput = render;
 $("parts").onchange = controls;
 $("styles").onchange = controls;
 Promise.all([api("/api/songs"), api("/api/state")])
-  .then(([s, st]) => { songs = s.songs; showState(st); render(); })
+  .then(([s, st]) => { songs = s.songs; takes = s.takes; showState(st); render(); })
   .catch(e => { $("err").textContent = "Could not load: " + e.message; });
 </script>
 </body></html>
@@ -424,9 +492,15 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             if path == "/api/songs":
                 rows = sorted(store.songs.values(), key=lambda s: (s["artist"].casefold(), s["title"].casefold()))
-                return self._json(200, {"songs": rows})
+                return self._json(200, {"songs": rows, "takes": TAKES_PER_SONG if store.segments else 0})
             if path == "/api/state":
                 return self._json(200, store.state())
+            if path == "/api/segment.wav" and store.segments:
+                try:
+                    q = parse_qs(urlsplit(self.path).query)
+                    return self._send(200, store.segment_wav(q.get("song_id", [""])[0]), "audio/wav")
+                except (ValueError, OSError, IndexError) as e:
+                    return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -445,7 +519,7 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
                 if len(audio) != n:
                     raise ValueError("upload was cut off")
                 row = store.save(q.get("song_id", [""])[0], q.get("part", [""])[0], q.get("style", [""])[0],
-                                 self.headers.get("Content-Type", ""), audio)
+                                 self.headers.get("Content-Type", ""), audio, q.get("listened", ["0"])[0] == "1")
             except (ValueError, OSError) as e:
                 return self._json(400, {"error": str(e)})
             share = row["voiced_share"]
@@ -455,13 +529,27 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)   # loopback only
 
 
+def voiced_share_of():
+    """audio bytes -> voiced share. Decoding and pitch only: nothing is matched."""
+    from humtosong import pitch
+    from humtosong.service.engine import Engine
+    from humtosong.service.settings import Settings
+
+    decoder = Engine(Settings.from_env())   # decode() only; no reference set is loaded
+    return lambda audio: feedback.voiced_share(*pitch.extract(decoder.decode(audio), "tiny"))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8766)
+    ap.add_argument("--segments", action="store_true", help="blind takes of the selected segments")
     a = ap.parse_args(argv)
     try:
-        bench = diagnose_hum.Diagnoser()   # loads the demo reference set and the decoder once
-        store = Store(judge=bench.take)
+        if a.segments:
+            store = Store(analyze=voiced_share_of(), segments=True)
+        else:
+            bench = diagnose_hum.Diagnoser()   # loads the demo reference set and the decoder once
+            store = Store(judge=bench.take)
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot start: {e}")
         return 1
