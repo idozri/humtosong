@@ -16,6 +16,9 @@ Steps (run with an isolated interpreter, since the archive is untrusted data):
   python -I scripts/demo_private.py serve          # http://127.0.0.1:8765/, tick songs
   python -I scripts/demo_private.py finalize       # ticked -> data/demo_private/
 
+`serve` also has the segment selection page at http://127.0.0.1:8765/segments
+(scripts/segment_select.py), which writes data/private/segments.csv.
+
 Checking and trimming the finished set:
   python -I scripts/demo_private.py full-previews --ids L0001_0001 L0002_0001   # or --all
       whole-melody WAVs + track details in data/private/previews_full/
@@ -29,6 +32,8 @@ Serve the result with:  HTS_REFERENCE_DIR=data/demo_private  (local run only, ne
 from __future__ import annotations
 
 import argparse
+import csv
+import importlib.util
 import json
 import re
 import sys
@@ -50,6 +55,7 @@ PREVIEWS = PRIV / "previews"
 LISTEN = PRIV / "listen"
 CANDIDATES = PRIV / "candidates.json"
 TICKED = PRIV / "ticked.json"
+SEGMENTS = PRIV / "segments.csv"
 FINAL = ROOT / "data" / "demo_private"
 
 PREVIEW_SEC = 25.0
@@ -449,14 +455,24 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/previews/(L\d{4}_0001)\.wav", path)
         if m and (PREVIEWS / f"{m[1]}.wav").is_file():
             return self._send(200, (PREVIEWS / f"{m[1]}.wav").read_bytes(), "audio/wav")
+        if self.server.selector is not None:
+            reply = self.server.segments.handle_get(self.server.selector, self.path)
+            if reply is not None:
+                return self._send(*reply)
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
-        if not self._host_ok() or self.path != "/api/ticked" or self.headers.get("Content-Type") != "application/json":
+        origin_ok = self.headers.get("Origin") in (None, f"http://{self.headers.get('Host', '')}")
+        if not self._host_ok() or not origin_ok or self.path not in ("/api/ticked", "/api/selection") \
+                or self.headers.get("Content-Type") != "application/json":
             return self._send(403, b"forbidden", "text/plain")
         n = int(self.headers.get("Content-Length", "0"))
         if n > 100_000:
             return self._send(413, b"too large", "text/plain")
+        if self.path == "/api/selection":
+            if self.server.selector is None:
+                return self._send(404, b"not found", "text/plain")
+            return self._send(*self.server.segments.handle_post(self.server.selector, self.rfile.read(n)))
         try:
             ids = json.loads(self.rfile.read(n))["ids"]
             known = {r["id"] for r in json.loads(CANDIDATES.read_text(encoding="utf-8"))["songs"] if r["usable"]}
@@ -467,17 +483,68 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, b"{}", "application/json")
 
 
+def make_server(port: int) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)   # loopback only
+    srv.segments = segment_select()
+    srv.selector = srv.segments.Selector(sys.modules[__name__]) if CANDIDATES.is_file() else None
+    return srv
+
+
 def cmd_serve(a) -> int:
     if not (LISTEN / "index.html").is_file():
         print("run `select` first")
         return 1
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)   # loopback only
-    print(f"http://127.0.0.1:{a.port}/   (Ctrl+C to stop; ticks are saved to {TICKED})")
+    srv = make_server(a.port)
+    print(f"http://127.0.0.1:{a.port}/            tick songs (saved to {TICKED})")
+    print(f"http://127.0.0.1:{a.port}/segments    pick songs and segments (saved to {SEGMENTS})")
+    print("Ctrl+C to stop")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     return 0
+
+
+# ----------------------------------------------------------------------------- segment choices
+SEL_COLS = ("song_id", "start", "end", "status", "source", "track")
+
+
+def read_selection(path: Path) -> dict[str, dict]:
+    """The choices saved by the selection page: song id -> {start, end, status, source, track}."""
+    if not path.is_file():
+        return {}
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != SEL_COLS:
+            raise ValueError(f"{path}: expected the header {','.join(SEL_COLS)}")
+        out = {}
+        for r in reader:
+            if r["song_id"] in out:
+                raise ValueError(f"{path}: {r['song_id']} listed twice")
+            out[r["song_id"]] = {"start": parse_time(r["start"]) if r["start"] else None,
+                                 "end": parse_time(r["end"]) if r["end"] else None,
+                                 "status": r["status"], "source": r["source"], "track": int(r["track"])}
+    return out
+
+
+def write_selection(path: Path, rows: dict[str, dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(SEL_COLS)
+        for sid in sorted(rows):
+            r = rows[sid]
+            w.writerow([sid] + ["" if r[k] is None else r[k] for k in SEL_COLS[1:]])
+    tmp.replace(path)
+
+
+def segment_select():
+    """The selection page module, loaded by path (this script is run with `python -I`)."""
+    spec = importlib.util.spec_from_file_location("segment_select", Path(__file__).with_name("segment_select.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # ----------------------------------------------------------------------------- finalize
