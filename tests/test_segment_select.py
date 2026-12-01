@@ -105,3 +105,35 @@ def test_http_routes_and_origin_check(lib):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_segments_builds_three_sets_from_the_page_csv(lib, tmp_path):
+    from humtosong import contour
+    from humtosong.service import refset
+
+    ids = [SID, "L0002_0001", "L0003_0001"]
+    cands = json.loads(dp.CANDIDATES.read_text(encoding="utf-8"))["songs"]
+    cands += [{**cands[0], "id": i, "title": f"Other {i[:5]}"} for i in ids[1:]]
+    dp.CANDIDATES.write_text(json.dumps({"songs": cands}), encoding="utf-8")
+    base = contour.midi_contour(dp.MELODY / f"{SID}.mid")
+    src = tmp_path / "demo_private"
+    refset.build({i: base for i in ids}, src, {i: {"artist": "A", "title": i} for i in ids})
+    sel = dp.segment_select().Selector(dp)
+    other = sel.tracks(SID)[1]
+    dp.write_selection(dp.SEGMENTS, {
+        SID: {"start": 5.0, "end": 25.0, "status": "correct", "source": other["source"], "track": other["track"]},
+        ids[1]: {"start": 0.0, "end": 20.0, "status": "wrong", "source": V1, "track": cands[0]["track"]},
+        ids[2]: {"start": None, "end": None, "status": "correct", "source": V1, "track": cands[0]["track"]}})
+    out = tmp_path / "demo_segments"
+    assert dp.main(["segments", str(dp.SEGMENTS), "--source", str(src), "--out", str(out)]) == 0
+
+    seg, selected, verified = (refset.load(tmp_path / n) for n in ("demo_segments", "demo_selected", "demo_verified"))
+    assert [s.id for s in seg.songs] == [s.id for s in selected.songs] == [SID]
+    assert [s.id for s in verified.songs] == ids
+    assert len(seg.flat) == 400                                          # 20 s of 50 ms frames
+    assert not np.array_equal(selected.flat, base.astype(np.float64))     # the replaced track
+    assert np.array_equal(verified.flat[: len(selected.flat)], selected.flat)
+    assert np.array_equal(verified.flat[verified.offsets[1]:verified.offsets[2]], base.astype(np.float64))
+    snap = json.loads((tmp_path / "demo_segments_selection.json").read_text(encoding="utf-8"))
+    assert list(snap["songs"]) == [SID] and snap["changed_tracks"] == [SID]
+    assert refset.load(src).songs and np.array_equal(refset.load(src).flat[: len(base)], base.astype(np.float64))

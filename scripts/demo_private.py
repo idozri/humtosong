@@ -23,8 +23,14 @@ Checking and trimming the finished set:
   python -I scripts/demo_private.py full-previews --ids L0001_0001 L0002_0001   # or --all
       whole-melody WAVs + track details in data/private/previews_full/
   python -I scripts/demo_private.py segments data/private/segments.csv
-      data/demo_segments/: each reference cut to a 15-25 s segment you chose. CSV lines are
-      song_id,start,end with times (seconds or m:ss) as heard in the full-length preview.
+      With the CSV written by the selection page, builds three sets (only status=correct rows,
+      each with the melody track chosen on the page):
+        data/demo_segments/                 the selected songs cut to their segment
+        data/demo_selected/                 the selected songs, whole
+        data/demo_verified/                 all songs of --source, replaced tracks swapped in
+        data/demo_segments_selection.json   what was built (read by the recorder and the evaluation)
+      A hand-written CSV (song_id,start,end; times in seconds or m:ss as heard in the full-length
+      preview) builds only the cut set, for the songs in --source.
 
 This never touches data/refset, the HumTrans data or any matching code.
 Serve the result with:  HTS_REFERENCE_DIR=data/demo_private  (local run only, never in Docker).
@@ -38,6 +44,7 @@ import json
 import re
 import sys
 import tarfile
+import types
 import unicodedata
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -664,11 +671,81 @@ def read_segments(path: Path) -> dict[str, tuple[float, float]]:
     return out
 
 
+def cut(c: np.ndarray, start: float, end: float, sid: str) -> np.ndarray:
+    """The segment of a reference contour (seconds from its first note), median-centred again."""
+    from humtosong import contour
+
+    i, j = (round(t / contour.FRAME) for t in (start, end))
+    if j > len(c) + 1:
+        raise ValueError(f"{sid}: segment ends after the melody ({mmss(len(c) * contour.FRAME)})")
+    return c[i:j] - np.median(c[i:j])
+
+
+def is_page_csv(path: Path) -> bool:
+    with open(path, encoding="utf-8-sig") as f:
+        return f.readline().strip() == ",".join(SEL_COLS)
+
+
+def build_selection(a) -> int:
+    """The three reference sets of the segment comparison, from the selection page's CSV."""
+    from humtosong import contour
+    from humtosong.service import refset
+
+    rows = read_selection(a.list)
+    correct = {i: r for i, r in rows.items() if r["status"] == "correct"}
+    selected = {i: r for i, r in correct.items() if r["start"] is not None and r["end"] is not None}
+    if not selected:
+        raise ValueError("no song is marked correct AND has a segment")
+    ref = refset.load(a.source)
+    unknown = sorted(set(correct) - {s.id for s in ref.songs})
+    if unknown:
+        raise ValueError(f"not in {a.source}: {unknown[:5]}")
+    sel = segment_select().Selector(types.SimpleNamespace(**globals()))
+
+    whole = {s.id: ref.flat[ref.offsets[i]:ref.offsets[i + 1]] for i, s in enumerate(ref.songs)}
+    meta = {s.id: {"artist": s.artist, "title": s.title} for s in ref.songs}
+    changed = []
+    for sid, r in sorted(correct.items()):
+        if (r["source"], r["track"]) == sel.default_track(sid):
+            continue                                   # the stored contour, byte for byte
+        path = PRIV / "melody_alt" / f"{sid}.mid"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_midi(sel.notes(sid, r["source"], r["track"]), path)
+        whole[sid] = contour.midi_contour(path)
+        changed.append(sid)
+
+    segments = {}
+    for sid, r in selected.items():
+        if not SEG_MIN <= r["end"] - r["start"] <= SEG_MAX:
+            raise ValueError(f"{sid}: segment must be {SEG_MIN:g}-{SEG_MAX:g} s")
+        segments[sid] = cut(whole[sid], r["start"], r["end"], sid)
+
+    base = a.out.parent
+    for out, contours in ((base / "demo_verified", whole),
+                          (base / "demo_selected", {i: whole[i] for i in selected}),
+                          (a.out, segments)):
+        refset.build(contours, out, {i: meta[i] for i in contours})
+        print(f"{len(refset.load(out).songs):4d} songs -> {out}")
+    snapshot = base / f"{a.out.name}_selection.json"
+    snapshot.write_text(json.dumps({
+        "songs": {i: {k: r[k] for k in ("start", "end", "source", "track")} for i, r in sorted(selected.items())},
+        "changed_tracks": changed}, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"selection snapshot -> {snapshot}")
+    print(f"selected {len(selected)} songs; {len(changed)} use a replaced track; "
+          f"{sum(r['status'] == 'wrong' for r in rows.values())} marked wrong (left out); "
+          f"{len(correct) - len(selected)} correct without a segment (left out)")
+    if not 20 <= len(selected) <= 30:
+        print(f"note: the plan was 20-30 songs, this is {len(selected)}")
+    return 0
+
+
 def cmd_segments(a) -> int:
     from humtosong import contour
     from humtosong.service import refset
 
     try:
+        if is_page_csv(a.list):
+            return build_selection(a)
         segs = read_segments(a.list)
         ref = refset.load(a.source)
         ids = [s.id for s in ref.songs]
@@ -683,10 +760,7 @@ def cmd_segments(a) -> int:
         for i, song in enumerate(ref.songs):
             c = ref.flat[ref.offsets[i]:ref.offsets[i + 1]]
             if song.id in segs:
-                start, end = (round(t / contour.FRAME) for t in segs[song.id])
-                if end > len(c):
-                    raise ValueError(f"{song.id}: segment ends after the melody ({mmss(len(c) * contour.FRAME)})")
-                c = c[start:end] - np.median(c[start:end])
+                c = cut(c, *segs[song.id], song.id)
             contours[song.id] = c
             meta[song.id] = {"artist": song.artist, "title": song.title}
     except (OSError, ValueError) as e:
