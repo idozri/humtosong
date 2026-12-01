@@ -441,12 +441,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
+        """Audio honours a Range request, so a browser can start playing and seek without the whole file."""
+        total, part = len(body), None
+        if code == 200 and ctype == "audio/wav":
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            if m and (m[1] or m[2]):
+                first = int(m[1]) if m[1] else max(0, total - int(m[2]))
+                last = min(int(m[2]), total - 1) if m[1] and m[2] else total - 1
+                if first <= last:
+                    code, part, body = 206, f"bytes {first}-{last}/{total}", body[first:last + 1]
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if ctype == "audio/wav":
+            self.send_header("Accept-Ranges", "bytes")
+        if part:
+            self.send_header("Content-Range", part)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except ConnectionError:      # the browser stops a stream when you seek or close the song
+            pass
 
     def _host_ok(self) -> bool:  # refuse DNS-rebinding style requests
         return self.server.public or self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")

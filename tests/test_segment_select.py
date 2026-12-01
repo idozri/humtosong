@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -91,6 +92,13 @@ def test_http_routes_and_origin_check(lib):
         assert b"Pick songs" in urllib.request.urlopen(base + "/segments").read()
         state = json.load(urllib.request.urlopen(base + "/api/selection"))
         assert [s["id"] for s in state["songs"]] == [SID] and state["saved"] == {}
+
+        source, track = lib.default_track(SID)
+        url = f"{base}/full.wav?id={SID}&source={urllib.parse.quote(source)}&track={track}"
+        whole = urllib.request.urlopen(url).read()
+        for header, want in (("bytes=0-1", whole[:2]), ("bytes=100-", whole[100:]), ("bytes=-4", whole[-4:])):
+            r = urllib.request.urlopen(urllib.request.Request(url, headers={"Range": header}))
+            assert r.status == 206 and r.read() == want and r.headers["Content-Range"].endswith(f"/{len(whole)}")
 
         def post(obj, headers=()):
             req = urllib.request.Request(base + "/api/selection", data=json.dumps(obj).encode(),
