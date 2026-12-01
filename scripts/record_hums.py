@@ -1,4 +1,5 @@
-"""Local recording tool for the own-voice test set. Loopback only, never part of the service.
+"""Local recording tool for the own-voice test set. Binds to loopback, never part of the service.
+With --ngrok it can also be reached through an ngrok tunnel, behind a password.
 
   uv run python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
   uv run python scripts/record_hums.py --segments         new takes for the segment comparison
@@ -28,8 +29,12 @@ removed by deleting its audio file. Takes removed this way stay in results.csv (
 from __future__ import annotations
 
 import argparse
+import base64
+import hmac
 import json
+import os
 import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -50,6 +55,8 @@ PARTS = ("chorus", "verse", "other")
 STYLES = ("hum", "la", "na")
 EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4"}   # what the demo recorder can produce
 MAX_BYTES = 10 * 1024 * 1024
+# --ngrok only: tunnel hostnames accepted next to localhost. Every request then needs the password.
+NGROK_SUFFIXES = (".ngrok-free.app", ".ngrok-free.dev", ".ngrok.app", ".ngrok.dev", ".ngrok.io")
 TAKES_PER_SONG = 2      # segment mode
 
 
@@ -461,7 +468,8 @@ Promise.all([api("/api/songs"), api("/api/state")])
 """
 
 
-def make_server(store: Store, port: int) -> ThreadingHTTPServer:
+def make_server(store: Store, port: int, password: str | None = None) -> ThreadingHTTPServer:
+    """password=None: localhost only. With a password: ngrok hostnames too, and every request must send it."""
     class Handler(BaseHTTPRequestHandler):
         server_version = "record-hums"
 
@@ -479,14 +487,40 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
         def _json(self, code: int, obj: dict) -> None:
             self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
-        def _local(self) -> bool:   # refuse DNS rebinding and pages from other origins
+        def _known_host(self) -> bool:   # refuse DNS rebinding and pages from other origins
             host = self.headers.get("Host", "")
             origin = self.headers.get("Origin")
-            return host.split(":")[0] in ("127.0.0.1", "localhost") and origin in (None, f"http://{host}")
+            name = host.split(":")[0].lower()
+            if name in ("127.0.0.1", "localhost"):
+                return origin in (None, f"http://{host}")
+            return password is not None and name.endswith(NGROK_SUFFIXES) and origin in (None, f"https://{host}")
+
+        def _signed_in(self) -> bool:   # HTTP Basic; any user name
+            if password is None:
+                return True
+            kind, _, token = self.headers.get("Authorization", "").partition(" ")
+            try:
+                given = base64.b64decode(token, validate=True).partition(b":")[2]
+            except ValueError:
+                return False
+            return kind.lower() == "basic" and hmac.compare_digest(given, password.encode())
+
+        def _refused(self) -> bool:
+            """Send 403 or 401 and return True when the request may not proceed."""
+            if not self._known_host():
+                self._json(403, {"error": "forbidden"})
+            elif not self._signed_in():
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="record-hums", charset="UTF-8"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                return False
+            return True
 
         def do_GET(self):
-            if not self._local():
-                return self._json(403, {"error": "forbidden"})
+            if self._refused():
+                return
             path = urlsplit(self.path).path
             if path == "/":
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
@@ -505,7 +539,9 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
 
         def do_POST(self):
             url = urlsplit(self.path)
-            if not self._local() or url.path != "/api/hums":
+            if self._refused():
+                return
+            if url.path != "/api/hums":
                 return self._json(403, {"error": "forbidden"})
             try:
                 n = int(self.headers.get("Content-Length", ""))
@@ -543,7 +579,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8766)
     ap.add_argument("--segments", action="store_true", help="blind takes of the selected segments")
+    ap.add_argument("--ngrok", action="store_true",
+                    help="also accept requests through an ngrok tunnel; every request then needs a password "
+                         "(HTS_RECORD_PASSWORD, or a random one printed at start)")
     a = ap.parse_args(argv)
+    password = None
+    if a.ngrok:
+        password = os.environ.get("HTS_RECORD_PASSWORD") or secrets.token_urlsafe(9)
+        if len(password) < 8:
+            print("cannot start: HTS_RECORD_PASSWORD must be at least 8 characters")
+            return 1
     try:
         if a.segments:
             store = Store(analyze=voiced_share_of(), segments=True)
@@ -553,8 +598,11 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot start: {e}")
         return 1
-    srv = make_server(store, a.port)
+    srv = make_server(store, a.port, password)
     print(f"http://127.0.0.1:{a.port}/   (Ctrl+C to stop; {len(store.songs)} songs, saving to {store.out})")
+    if password:
+        print(f"ngrok mode: run `ngrok http {a.port}` in another terminal. User name: anything. Password: {password}")
+    sys.stdout.flush()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

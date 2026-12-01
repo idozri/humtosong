@@ -399,3 +399,8 @@ Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
 - Metrics: Top-1/5/10 and MRR (`eval.py`), mean over CREPE dither seeds 0-4, 95% bootstrap CI over songs, paired differences B-A, C-B, C-A, chance level per set. Share of takes where "Not sure" fires (margin < 0.10) and Top-1 with and without it.
 - Which set the demo uses: C if its Top-1 is above B's (equal: higher MRR), else B. A is the context for what the smaller catalogue buys.
 - Limits known in advance: B and C rank among 20-30 songs, so chance Top-10 is 33-50% and their numbers are not comparable to A as a matching improvement; one hummer; songs and segments are picked by the person who hums them, and may be replayed just before a take (recorded per take as `listened`); the 0.10 threshold was chosen on VALID with 993 references, not on catalogues this small.
+
+## 2026-12-01 Recorder: optional ngrok access (no matching change)
+- `scripts/record_hums.py --ngrok` accepts ngrok hostnames besides localhost; every request then needs a password (HTTP Basic; `HTS_RECORD_PASSWORD` or random per start). Without the flag behaviour is unchanged. The server still binds to 127.0.0.1.
+- This relaxes the earlier "local only" rule, at the author's request: the song list, results and (with `--segments`) reference audio are reachable by anyone who has the link and the password.
+- `eval.py` not re-run: matching is unchanged. Checked with tests that send an ngrok Host header; not tried through a real tunnel.

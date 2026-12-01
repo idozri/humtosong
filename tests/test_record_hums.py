@@ -1,4 +1,5 @@
 """scripts/record_hums.py against a temporary data directory (no real songs or audio needed)."""
+import base64
 import importlib.util
 import json
 import re
@@ -163,3 +164,38 @@ def test_segment_mode_is_blind_separate_and_records_the_segment(tmp_path):
     assert wav[:4] == b"RIFF" and len(wav) == pytest.approx(20 * 16000 * 2, rel=0.03)
     with pytest.raises(ValueError):
         store.segment_wav("L9999_0001")
+
+
+def test_ngrok_host_needs_the_flag_and_the_password(store):
+    def status(srv, host, password=None, origin=None, data=None, path="/api/state"):
+        headers = {"Host": host, "Content-Type": "audio/webm"}
+        if origin:
+            headers["Origin"] = origin
+        if password is not None:
+            headers["Authorization"] = "Basic " + base64.b64encode(f"me:{password}".encode()).decode()
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    host, local_only, tunnel = "abc.ngrok-free.app", rh.make_server(store, 0), rh.make_server(store, 0, "s3cret-pass")
+    for srv in (local_only, tunnel):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert status(local_only, host) == 403                          # without --ngrok nothing changes
+        assert status(tunnel, "example.com", "s3cret-pass") == 403
+        assert status(tunnel, host) == 401
+        assert status(tunnel, host, "wrong") == 401
+        assert status(tunnel, "localhost") == 401                       # a rewritten Host header is no way round
+        assert status(tunnel, host, "s3cret-pass") == 200
+        post = {"data": b"x", "path": f"/api/hums?song_id={SID}&part=chorus&style=hum"}
+        assert status(tunnel, host, origin=f"https://{host}", **post) == 401
+        assert status(tunnel, host, "s3cret-pass", origin="https://other.ngrok-free.app", **post) == 403
+        assert not store.out.exists()
+        assert status(tunnel, host, "s3cret-pass", origin=f"https://{host}", **post) == 200
+    finally:
+        for srv in (local_only, tunnel):
+            srv.shutdown()
+            srv.server_close()
