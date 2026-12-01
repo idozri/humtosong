@@ -10,3 +10,8 @@ tests/
 .pytest_cache/
 AGENTS.md
 CLAUDE.md
+*.mid
+*.midi
+*.wav
+*.mp3
+*.npz

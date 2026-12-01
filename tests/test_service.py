@@ -10,13 +10,13 @@ from humtosong.service.settings import Settings
 
 
 def test_settings_defaults_and_validation(monkeypatch):
-    for k in ("HTS_CREPE_MODEL", "HTS_TOP_K", "HTS_MAX_AUDIO_SEC", "HTS_DATA_DIR", "HTS_REFERENCE_SET"):
+    for k in ("HTS_CREPE_MODEL", "HTS_TOP_K", "HTS_MAX_AUDIO_SEC", "HTS_REFERENCE_DIR"):
         monkeypatch.delenv(k, raising=False)
     s = Settings.from_env()
     assert (s.crepe_model, s.top_k, s.max_audio_sec) == ("tiny", 5, 30.0)
-    assert s.reference_set == s.data_dir / "reference_set.json"
-    monkeypatch.setenv("HTS_DATA_DIR", "/x")
-    assert Settings.from_env().reference_set.as_posix() == "/x/reference_set.json"
+    assert s.reference_dir.name == "refset"
+    monkeypatch.setenv("HTS_REFERENCE_DIR", "/refset")
+    assert Settings.from_env().reference_dir.as_posix() == "/refset"
     monkeypatch.setenv("HTS_TOP_K", "many")
     with pytest.raises(SystemExit):
         Settings.from_env()

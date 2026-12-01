@@ -22,6 +22,25 @@
   button:disabled { opacity:.5; cursor:default; }
   #err { color:var(--rec); margin-top:16px; white-space:pre-wrap; }
   #warn { color:var(--muted); margin-top:16px; font-size:.9rem; }
+  #meter[hidden], #tip:empty { display:none; }
+  #meter { margin:0 0 16px; }
+  #meter-track { height:12px; border-radius:6px; background:var(--line); overflow:hidden; }
+  #meter-fill { height:100%; width:0; background:var(--accent); }
+  #meter.quiet #meter-fill { background:var(--rec); }
+  #meter-label { font-size:.85rem; color:var(--muted); margin-top:4px; min-height:1.5em; }
+  #tip { margin-top:16px; padding:10px 14px; border-radius:10px; background:var(--bar); }
+  #panel[hidden] { display:none; }
+  #sure { font-weight:600; color:var(--rec); margin:0 0 12px; min-height:0; }
+  #sure:empty { display:none; }
+  dl.quality { display:grid; grid-template-columns:auto auto; gap:4px 24px; margin:20px 0 0; font-size:.9rem; font-variant-numeric:tabular-nums; }
+  dl.quality dt { color:var(--muted); }
+  dl.quality dd { margin:0; text-align:right; }
+  #plot svg { width:100%; height:auto; display:block; margin-top:16px; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  #plot path { stroke-width:2; }
+  #plot path.q { stroke:var(--accent); }
+  #plot path.r { stroke:var(--muted); stroke-dasharray:5 4; }
+  #plot text { fill:var(--muted); font-size:11px; }
+  #plot-note { color:var(--muted); font-size:.8rem; margin-top:6px; }
   ol { list-style:none; padding:0; margin:24px 0 0; text-align:left; }
   li { border:1px solid var(--line); background:var(--card); border-radius:10px; margin-bottom:8px; padding:10px 14px; position:relative; overflow:hidden; }
   li .bar { position:absolute; inset:0 auto 0 0; background:var(--bar); z-index:0; }
@@ -31,22 +50,61 @@
   li small { position:relative; z-index:1; display:block; color:var(--muted); font-size:.8rem; }
   #timings { color:var(--muted); font-size:.85rem; margin-top:16px; font-variant-numeric:tabular-nums; }
   footer { color:var(--muted); font-size:.8rem; margin-top:32px; }
+  nav { margin:0 0 16px; font-size:.95rem; }
+  nav a { color:var(--accent); text-decoration:none; font-weight:600; }
+  nav a:hover, nav a:focus { text-decoration:underline; }
+  #songs-view[hidden], #hum-view[hidden] { display:none; }
+  .hint { color:var(--muted); margin:0 0 16px; }
+  #filter { width:100%; font:inherit; padding:12px 14px; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  #song-count { color:var(--muted); font-size:.9rem; margin:12px 0 8px; font-variant-numeric:tabular-nums; }
+  ul#song-list { list-style:none; padding:0; margin:0; }
+  ul#song-list li { margin-bottom:6px; padding:10px 14px; overflow:visible; }
+  ul#song-list .artist { color:var(--muted); font-size:.85rem; display:block; }
+  ul#song-list .title { font-weight:600; overflow-wrap:anywhere; }
+  ul#song-list li.matched { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent); background:var(--bar); }
+  ul#song-list li.matched .tag { display:inline; }
+  .tag { display:none; margin-left:8px; font-size:.75rem; font-weight:700; color:var(--accent); }
+  #songs-msg { color:var(--muted); }
 </style>
 </head>
 <body>
 <main>
   <h1>Hum to Song</h1>
+  <nav>
+    <a href="#" id="nav-hum" hidden>&larr; Back to humming</a>
+    <a href="#songs" id="nav-songs">Songs you can try</a>
+  </nav>
+  <section id="songs-view" hidden>
+    <p class="hint">Hum or sing the melody for 8-10 seconds, the main tune or chorus works best.</p>
+    <input id="filter" type="search" placeholder="Search artist or title" aria-label="Search songs" autocomplete="off">
+    <div id="song-count" aria-live="polite"></div>
+    <div id="songs-msg"></div>
+    <ul id="song-list"></ul>
+  </section>
+  <div id="hum-view">
   <p class="lead">Hum the melody for 10 seconds, without words. Stop early if you must, but 8&ndash;10 seconds works best.</p>
   <div class="panel">
     <div id="count">&nbsp;</div>
     <div id="status">Ready.</div>
+    <div id="meter" hidden>
+      <div id="meter-track" role="meter" aria-label="Microphone level" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-60"><div id="meter-fill"></div></div>
+      <div id="meter-label" aria-live="polite"></div>
+    </div>
     <button id="btn">Start humming</button>
     <div id="err" role="alert"></div>
+    <div id="tip" role="status"></div>
     <div id="warn"></div>
   </div>
+  <div id="sure" role="status"></div>
   <ol id="results" aria-live="polite"></ol>
+  <div id="panel" hidden>
+    <dl id="quality" class="quality" aria-label="Take quality"></dl>
+    <div id="plot"></div>
+    <div id="plot-note"></div>
+  </div>
   <div id="timings"></div>
-  <footer>Songs are identified by dataset ID (HumTrans music ID and segment): the dataset has no titles. Needs a microphone and HTTPS or localhost.</footer>
+  <footer>Results show artist and title when the reference set has them, otherwise the dataset IDs. Needs a microphone and HTTPS or localhost.</footer>
+  </div>
 </main>
 <script>
 const SECONDS = 10;
@@ -58,7 +116,51 @@ function pickMime() {
   return c.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
 }
 function setBusy(b) { $("btn").disabled = b; }
-function reset() { $("err").textContent = ""; $("warn").textContent = ""; $("timings").textContent = ""; $("results").innerHTML = ""; }
+function reset() { $("err").textContent = ""; $("warn").textContent = ""; $("tip").textContent = ""; $("timings").textContent = ""; $("results").innerHTML = ""; $("sure").textContent = ""; $("panel").hidden = true; matchedIds = new Set(); applyMatched(); }
+
+// ---- level meter (display only: reads the microphone stream, does not touch the recording) ----
+const METER_FLOOR_DB = -60, QUIET_DB = -35, QUIET_WINDOW_MS = 1500;
+let audioCtx = null, meterFrame = null;
+
+function startMeter(src) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  try {
+    audioCtx = new Ctx();
+    audioCtx.resume();
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    audioCtx.createMediaStreamSource(src).connect(analyser);
+    const buf = new Float32Array(analyser.fftSize), began = performance.now();
+    let recent = [];
+    $("meter").hidden = false;
+    const tick = () => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      const db = Math.max(METER_FLOOR_DB, 10 * Math.log10(sum / buf.length + 1e-12)), now = performance.now();
+      recent.push([now, db]);
+      recent = recent.filter(p => now - p[0] <= QUIET_WINDOW_MS);
+      // judged on the loudest moment of the last window, so a breath does not count as too quiet
+      const quiet = now - began >= QUIET_WINDOW_MS && Math.max(...recent.map(p => p[1])) < QUIET_DB;
+      $("meter-fill").style.width = Math.min(100, 100 * (1 - db / METER_FLOOR_DB)) + "%";
+      $("meter-track").setAttribute("aria-valuenow", Math.round(db));
+      $("meter").classList.toggle("quiet", quiet);
+      const label = quiet ? "Too quiet: hum louder or move closer." : "Microphone level";
+      if ($("meter-label").textContent !== label) $("meter-label").textContent = label;
+      meterFrame = requestAnimationFrame(tick);
+    };
+    tick();
+  } catch (e) {
+    stopMeter();   // the meter is optional: recording must work without it
+  }
+}
+function stopMeter() {
+  cancelAnimationFrame(meterFrame);
+  if (audioCtx) audioCtx.close();
+  audioCtx = null;
+  $("meter").hidden = true;
+}
 
 async function start() {
   reset();
@@ -79,6 +181,7 @@ async function start() {
   recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   recorder.onstop = upload;
   recorder.start();
+  startMeter(stream);
   let left = SECONDS;
   $("count").textContent = left;
   $("status").textContent = "Recording... hum now.";
@@ -93,6 +196,7 @@ async function start() {
 
 function stop() {
   clearInterval(timer);
+  stopMeter();
   if (recorder && recorder.state !== "inactive") recorder.stop();
   if (stream) stream.getTracks().forEach(t => t.stop());
   $("btn").classList.remove("rec");
@@ -111,7 +215,6 @@ async function upload() {
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
     show(j);
-    $("status").textContent = "Top 5 matches";
   } catch (e) {
     $("status").textContent = "Ready.";
     $("err").textContent = "Matching failed: " + e.message;
@@ -128,7 +231,7 @@ function show(j) {
     const w = worst === best ? 100 : 100 - 70 * (r.cost - best) / (worst - best);
     li.innerHTML = '<div class="bar" style="width:' + w + '%"></div>' +
       '<div class="row"><span class="name"></span><span class="meta"></span></div>';
-    li.querySelector(".name").textContent = r.rank + ". Music " + r.music_id + " · segment " + Number(r.segment_id);
+    li.querySelector(".name").textContent = r.rank + ". " + r.label;
     li.querySelector(".meta").textContent = "cost " + r.cost.toFixed(2);
     if (r.same_melody_as.length) {
       const s = document.createElement("small");
@@ -137,10 +240,116 @@ function show(j) {
     }
     ol.appendChild(li);
   }
+  const top = j.results[0], sure = j.confidence.sure;
+  // a "not sure" answer does not highlight a song in the catalogue: the top-1 is not presented as confident
+  matchedIds = new Set(sure && top ? [top.song, ...top.same_melody_as] : []);
+  applyMatched();
+  $("status").textContent = sure ? "Top 5 matches" : "Top 5 closest matches";
+  $("sure").textContent = sure ? "" : j.confidence.message;
+  renderQuality(j.quality);
+  drawPlot(j.alignment);
+  $("panel").hidden = false;
   $("warn").textContent = (j.warnings || []).join(" ");
+  $("tip").textContent = j.tip || "";
   const t = j.timings_ms;
   $("timings").textContent = "decode " + t.decode + " ms · pitch " + t.pitch + " ms · match " + t.match + " ms · total " + t.total + " ms · request " + j.request_id;
 }
+
+// ---- take quality and the contour plot (text is set with textContent; numbers only in the SVG) ----
+function renderQuality(q) {
+  const fmt = (v, unit) => (v === null || v === undefined) ? "-" : v + " " + unit;
+  const rows = [
+    ["Duration", fmt(q.duration_sec, "s")],
+    ["Voiced", Math.round(100 * q.voiced_share) + "% (" + q.voiced_sec + " s)"],
+    ["Loudness", fmt(q.loudness_dbfs, "dBFS")],
+    ["Noise floor", fmt(q.noise_dbfs, "dBFS")],
+    ["Signal over noise", fmt(q.snr_db, "dB")],
+  ];
+  const dl = $("quality"); dl.textContent = "";
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v;
+    dl.append(dt, dd);
+  }
+}
+function drawPlot(al) {
+  const box = $("plot"), note = $("plot-note");
+  box.textContent = ""; note.textContent = "";
+  if (!al || !al.query || !al.query.length) return;
+  const NS = "http://www.w3.org/2000/svg", W = 520, H = 170, P = 12;
+  const series = [["q", al.query]];
+  if (al.reference) series.push(["r", al.reference]);
+  const all = series.flatMap(s => s[1]), lo = Math.min(...all), span = (Math.max(...all) - lo) || 1;
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Contour of your hum" + (al.reference ? " over the top match" : ""));
+  for (const [cls, pts] of series) {
+    const d = pts.map((v, i) => {
+      const x = P + (W - 2 * P) * (pts.length > 1 ? i / (pts.length - 1) : 0);
+      const y = P + (H - 2 * P - 14) * (1 - (v - lo) / span);
+      return (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+    }).join(" ");
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d); path.setAttribute("fill", "none"); path.setAttribute("class", cls);
+    svg.appendChild(path);
+  }
+  const t = document.createElementNS(NS, "text");
+  t.setAttribute("x", P); t.setAttribute("y", H - 4); t.textContent = "time (stretched to fit), semitones";
+  svg.appendChild(t);
+  box.appendChild(svg);
+  note.textContent = al.reference
+    ? "Your hum (blue) over the best-aligned part of the top match (grey, dashed). The timing is stretched: the matcher aligns timing, not seconds."
+    : "Your hum (blue). The top match's melody is not shown on this server.";
+}
+
+// ---- "Songs you can try" ----
+let allSongs = null, matchedIds = new Set();
+
+function applyMatched() {
+  document.querySelectorAll("#song-list li").forEach(li => li.classList.toggle("matched", matchedIds.has(li.dataset.id)));
+}
+function renderSongs() {
+  const q = $("filter").value.trim().toLowerCase();
+  const shown = allSongs.filter(s => !q || (s.artist + " " + s.title).toLowerCase().includes(q));
+  const ul = $("song-list"); ul.innerHTML = "";
+  for (const s of shown) {
+    const li = document.createElement("li");
+    li.dataset.id = s.id;
+    li.innerHTML = '<span class="artist"></span><span class="title"></span><span class="tag">matched</span>';
+    li.querySelector(".artist").textContent = s.artist;
+    li.querySelector(".title").textContent = s.title;
+    ul.appendChild(li);
+  }
+  const n = shown.length, total = allSongs.length;
+  $("song-count").textContent = (q ? n + " of " + total : total) + " song" + (total === 1 ? "" : "s");
+  $("songs-msg").textContent = n ? "" : "No songs match your search.";
+  applyMatched();
+}
+async function loadSongs() {
+  if (allSongs) return;
+  $("songs-msg").textContent = "Loading...";
+  try {
+    const r = await fetch("/songs");
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+    if (!j.titles_available) { $("songs-msg").textContent = j.message; $("filter").hidden = true; return; }
+    allSongs = j.songs;
+    renderSongs();
+  } catch (e) {
+    $("songs-msg").textContent = "Could not load the song list: " + e.message;
+  }
+}
+function route() {
+  const songs = location.hash === "#songs";
+  $("songs-view").hidden = !songs; $("hum-view").hidden = songs;
+  $("nav-songs").hidden = songs; $("nav-hum").hidden = !songs;
+  if (songs) loadSongs();
+}
+$("filter").addEventListener("input", () => { if (allSongs) renderSongs(); });
+$("nav-hum").addEventListener("click", e => { e.preventDefault(); history.pushState(null, "", location.pathname); route(); });
+window.addEventListener("hashchange", route);
+route();
 
 $("btn").addEventListener("click", () => { (recorder && recorder.state === "recording") ? stop() : start(); });
 </script>

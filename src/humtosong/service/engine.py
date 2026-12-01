@@ -2,11 +2,10 @@
 
 Reuses the research code unchanged (pitch.extract, contour.*, dtw.match_all,
 match.ref_classes); this module only decodes audio, loads references from
-configurable paths, and formats results.
+a reference-set directory (contours + manifest, no MIDI), and formats results.
 """
 from __future__ import annotations
 
-import json
 import subprocess
 import threading
 import time
@@ -16,7 +15,8 @@ import numpy as np
 
 from .. import contour, pitch
 from ..dtw import match_all
-from ..match import BASE, FIX2, ref_classes
+from ..match import BASE, FIX2
+from . import feedback, refset
 from .settings import Settings
 
 # frozen-v1: base voicing (thr 0.5, min_run 0) + key search -4..+4 + subsequence DTW.
@@ -28,9 +28,10 @@ TAG = "frozen-v1"
 class ServiceError(Exception):
     """Expected, user-facing failure with an HTTP status and a stable code."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, voiced_share: float | None = None):
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
+        self.voiced_share = voiced_share   # set when pitch was extracted before the failure
 
 
 @dataclass
@@ -56,23 +57,12 @@ class Engine:
             numba.set_num_threads(s.threads)
             torch.set_num_threads(s.threads)
         t0 = time.perf_counter()
-        if not s.reference_set.is_file():
-            raise SystemExit(f"startup error: reference set not found: {s.reference_set}")
-        ref = json.loads(s.reference_set.read_text())
-        self.songs = sorted(ref)
-        conts = []
-        for song in self.songs:
-            path = s.data_dir / ref[song]
-            if not path.is_file():
-                raise SystemExit(f"startup error: MIDI for {song} not found: {path}")
-            conts.append(contour.midi_contour(path))
-        self.flat = np.concatenate(conts).astype(np.float64)
-        self.offsets = np.concatenate([[0], np.cumsum([len(c) for c in conts])]).astype(np.int64)
-        self.cls = np.array(ref_classes(self.songs, conts))
-        self.n_classes = int(self.cls.max()) + 1
-        self.members = [[] for _ in range(self.n_classes)]
-        for i, c in enumerate(self.cls):
-            self.members[c].append(self.songs[i])
+        try:
+            self.ref = refset.load(s.reference_dir)
+        except (refset.RefSetError, OSError, ValueError, KeyError) as e:
+            raise SystemExit(f"startup error: reference set {s.reference_dir}: {e}")
+        self.flat, self.offsets = self.ref.flat, self.ref.offsets
+        self.n_classes = self.ref.n_classes
         self.shifts = np.asarray(FROZEN["shifts"], dtype=np.float64)
         t_refs = time.perf_counter() - t0
         # warm-up: numba JIT of match_all and the first torch/CREPE call
@@ -80,9 +70,10 @@ class Engine:
         tone = (0.3 * np.sin(2 * np.pi * 220 * np.arange(pitch.SR) / pitch.SR)).astype(np.float32)
         pitch.extract(tone, s.crepe_model)
         match_all(np.zeros(20), self.flat, self.offsets, self.shifts, True)
+        feedback.subseq_align(np.zeros(3), np.zeros(5))
         t_warm = time.perf_counter() - t0
         self.ready = True
-        return {"songs": len(self.songs), "classes": self.n_classes,
+        return {"songs": len(self.ref.songs), "classes": self.n_classes,
                 "load_references_ms": round(t_refs * 1000), "warmup_ms": round(t_warm * 1000)}
 
     # ---- stages ------------------------------------------------------------------
@@ -114,29 +105,24 @@ class Engine:
             t0 = time.perf_counter()
             f0, per = pitch.extract(wav, s.crepe_model)
             tm.pitch_ms = (time.perf_counter() - t0) * 1000
+            share = round(feedback.voiced_share(f0, per), 3)
+            qual = feedback.quality(wav, f0, per)
             t0 = time.perf_counter()
             q = contour.query_contour(f0, per, thr=FROZEN["thr"], min_run=FROZEN["min_run"]).astype(np.float64)
             if len(q) == 0:
-                raise ServiceError(422, "no_pitch", "no voiced pitch detected: hum louder or closer to the microphone")
+                raise ServiceError(422, "no_pitch", "no voiced pitch detected: hum louder or closer to the microphone",
+                                   voiced_share=share)
             cost = match_all(q, self.flat, self.offsets, self.shifts, True)
             tm.match_ms = (time.perf_counter() - t0) * 1000
         # class-level ranking (identical reference melodies are one answer), as in evaluation
         ccost = np.full(self.n_classes, np.inf)
-        np.minimum.at(ccost, self.cls, cost)
-        order = np.argsort(ccost, kind="stable")[: s.top_k]
-        results = []
-        for rank, c in enumerate(order, start=1):
-            members = self.members[c]
-            music, segment = members[0].split("_")
-            results.append({
-                "rank": rank,
-                "song": members[0],
-                "music_id": music,
-                "segment_id": segment,
-                "same_melody_as": members[1:],
-                "cost": round(float(ccost[c]), 4),                 # mean semitone error per query frame; lower is better
-                "score": round(1.0 / (1.0 + float(ccost[c])), 4),  # similarity in (0,1]; NOT a probability
-                "title": None,                                      # HumTrans has no song titles
-            })
-        info = {"query_frames": int(len(q)), "query_sec": round(len(q) * contour.FRAME, 2)}
+        np.minimum.at(ccost, self.ref.cls, cost)
+        results = refset.result_rows(self.ref, ccost, s.top_k)
+        order = np.argsort(ccost, kind="stable")
+        conf = feedback.confidence(ccost[order[0]], ccost[order[1]] if len(order) > 1 else None)
+        ref_idx = self.ref.members[int(order[0])][0]   # the top class's first member (as result_rows shows)
+        ref = self.flat[self.offsets[ref_idx]:self.offsets[ref_idx + 1]]
+        align = feedback.best_alignment(q, ref, self.shifts, s.show_reference_contour)
+        info = {"query_frames": int(len(q)), "query_sec": round(len(q) * contour.FRAME, 2), "voiced_share": share,
+                "quality": qual, "confidence": conf, "alignment": align}
         return results, tm, info

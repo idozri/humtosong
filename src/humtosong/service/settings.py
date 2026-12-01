@@ -33,14 +33,25 @@ def _float(name: str, default: float) -> float:
         raise SystemExit(f"config error: {name}={raw!r} is not a number")
 
 
+def _flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw in (None, ""):
+        return default
+    if raw not in ("0", "1"):
+        raise SystemExit(f"config error: {name}={raw!r} must be 0 or 1")
+    return raw == "1"
+
+
 @dataclass(frozen=True)
 class Settings:
-    data_dir: Path
-    reference_set: Path          # JSON {song_id: midi path relative to data_dir}
+    reference_dir: Path          # read-only dir with manifest.json + contours.npz (see refset.py)
     crepe_model: str             # tiny | full
     top_k: int
     max_audio_sec: float         # longer uploads are rejected
     warn_below_sec: float        # shorter hums get an accuracy warning
+    show_reference_contour: bool # HTS_SHOW_REFERENCE_CONTOUR. Default off. 1 = /match also returns the
+                                 # reference melody stretch for the overlay plot. For the LOCAL PRIVATE DEMO
+                                 # ONLY: reference melodies are private data and must not be served publicly.
     max_upload_mb: int
     decode_timeout_sec: float
     ffmpeg: str
@@ -50,14 +61,13 @@ class Settings:
 
     @staticmethod
     def from_env() -> "Settings":
-        data_dir = Path(os.environ.get("HTS_DATA_DIR") or DATA)
         s = Settings(
-            data_dir=data_dir,
-            reference_set=Path(os.environ.get("HTS_REFERENCE_SET") or data_dir / "reference_set.json"),
+            reference_dir=Path(os.environ.get("HTS_REFERENCE_DIR") or DATA / "refset"),
             crepe_model=os.environ.get("HTS_CREPE_MODEL", "tiny"),
             top_k=_int("HTS_TOP_K", 5),
             max_audio_sec=_float("HTS_MAX_AUDIO_SEC", 30.0),
             warn_below_sec=_float("HTS_WARN_BELOW_SEC", 5.0),
+            show_reference_contour=_flag("HTS_SHOW_REFERENCE_CONTOUR", False),
             max_upload_mb=_int("HTS_MAX_UPLOAD_MB", 10),
             decode_timeout_sec=_float("HTS_DECODE_TIMEOUT_SEC", 20.0),
             ffmpeg=os.environ.get("HTS_FFMPEG", "ffmpeg"),

@@ -335,3 +335,30 @@ Code: `scripts/hum_table.py`. Table with song names: `data/results/hum_table.{md
 - AUC = chance that a random 50+ hum has a higher value than a random 1-2 hum.
 - The hummed section is not annotated. It was estimated by aligning each hum inside its true song; those stretches are 1.0-21.2 s long and are unreliable when the rank is poor. Short stretches repeat more, which inflates the first and third repeat rows. The fixed 8 s row was added after seeing the first output, as a check on this.
 - Four songs hummed twice got different ranks against the same reference (1/26, 25/115, 29/134, 52/86), so reference properties alone do not decide the rank.
+
+## 2026-12-01 Live feedback on takes (page, service, recorder; matching not changed)
+- Demo page: microphone level meter while recording ("too quiet" when the loudest moment of the last 1.5 s is below -35 dBFS). Display only; the recorded stream is untouched.
+- `/match` returns `voiced_share` (10 ms frames over the whole recording with periodicity > 0.5 and f0 > 0) and `tip` (set when the share is below 0.65). Never rejects. The share is in the `match` and `request` log lines, also for `no_pitch` rejections.
+- Recorder: new `style` field (hum / la / na), `voiced_share` stored per take and shown. The 32 earlier takes have neither (not backfilled). Needs `uv run`.
+- How often the 65% tip would have fired on the 30 stored own hums (shares from `data/results/hum_table.csv`): 12/30; rank 1-2: 0/5; rank 3-49: 2/10; rank 50+: 10/15. Same hums the observation came from, so not a validation, and no evidence that following the tip improves rank.
+- The meter threshold comes from those hums (90th percentile of 50 ms RMS per take: median -12 dBFS, minimum -35). Other microphones may differ.
+- `eval.py` not re-run: contour, DTW, voicing threshold and ranking are unchanged. 78 tests pass. Checked in headless Chrome with a fake microphone (synthetic tones: loud, very quiet, gappy); not checked with a real microphone or phone.
+- `tests/test_refset.py` no longer bans `AudioContext` on the page (the meter needs it); it now bans the Web Audio output and loading calls.
+
+## 2026-12-01 Result explanation panel: quality, confidence, contour plot (no matching change)
+- **Confidence (presentation only):** margin = second-best minus best class cost (frozen-v1, class level). Margin below 0.10 shows "Not sure - try again"; the top 5 are still listed, and no song is highlighted in the catalogue. Threshold chosen on **VALID** (765 queries, cached tiny pitch, frozen-v1 settings, not tuned for the UI):
+
+| margin < | flagged | top-1 correct among flagged | top-1 correct among kept | wrong top-1s caught |
+|---|---|---|---|---|
+| 0.02 | 7% | 22% | 88% | 43/126 |
+| 0.05 | 16% | 35% | 93% | 80/126 |
+| 0.10 (chosen) | 26% | 44% | 98% | 113/126 |
+| 0.15 | 33% | 51% | 99% | 122/126 |
+| 0.20 | 40% | 60% | 99% | 123/126 |
+
+  Top-1 correct on this run: 0.835 (639/765); the RESULTS log gives 0.837 for frozen-v1 on VALID. One query apart; not investigated. At 0.10, 57 correct answers are also shown as "not sure": the cost of the flag. Not measured on TEST, and not on real hums (own hums: 30 takes, too few for a threshold).
+- **Quality indicators** (per take): duration, voiced share and voiced seconds, loudness (90th percentile of 50 ms frame levels, dBFS: the sung parts), noise floor (10th percentile, dBFS, floored at -96), signal over noise (dB). Rough: a few dB of error is expected on a laptop microphone. Shown in the panel and logged per request.
+- **Contour plot:** the take's contour over the best-aligned stretch of the top match. Key shift = the lowest subsequence cost over -4..+4 (as in the matcher); the stretch = where the DTW path starts and ends (numba backtracking, checked against the matcher's cost in tests). Time is stretched to fit, since the plot is not in seconds.
+- **Reference melody is not sent by default.** The overlay needs the top match's contour, and the service otherwise never returns contours (`tests/test_songs.py`, `tests/test_refset.py`). Behind `HTS_SHOW_REFERENCE_CONTOUR=1` (default off), `/match` returns the reference stretch; without it the plot shows only the take. **Decision needed:** whether the overlay should be on in the demo. Not decided here.
+- **Checks:** 92 unit tests pass (`tests/test_feedback.py`: threshold edges, no-second-match, alignment vs matcher cost, key shift and span on a synthetic reference, quality levels, empty take, /match output, per-request log, reference off by default). Headless Chrome with a real service on the HumTrans reference set: panel, "Not sure - try again" and quality values render; synthetic tones (not hums) are "not sure", as expected. One VALID query with the overlay on: key shift 0, span 0.1-15.05 s for a 15 s query of the true song (plausible, not a benchmark).
+- Not tested: real microphone and phone; a visible overlay with a real reference melody (needs the flag on, i.e. the decision above).
