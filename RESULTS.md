@@ -362,3 +362,22 @@ Code: `scripts/hum_table.py`. Table with song names: `data/results/hum_table.{md
 - **Reference melody is not sent by default.** The overlay needs the top match's contour, and the service otherwise never returns contours (`tests/test_songs.py`, `tests/test_refset.py`). Behind `HTS_SHOW_REFERENCE_CONTOUR=1` (default off), `/match` returns the reference stretch; without it the plot shows only the take. **Decision needed:** whether the overlay should be on in the demo. Not decided here.
 - **Checks:** 92 unit tests pass (`tests/test_feedback.py`: threshold edges, no-second-match, alignment vs matcher cost, key shift and span on a synthetic reference, quality levels, empty take, /match output, per-request log, reference off by default). Headless Chrome with a real service on the HumTrans reference set: panel, "Not sure - try again" and quality values render; synthetic tones (not hums) are "not sure", as expected. One VALID query with the overlay on: key shift 0, span 0.1-15.05 s for a 15 s query of the true song (plausible, not a benchmark).
 - Not tested: real microphone and phone; a visible overlay with a real reference melody (needs the flag on, i.e. the decision above).
+
+## 2026-12-01 Local diagnostic tool for own hums (matching and frozen-v1 not changed)
+Code: `scripts/diagnose_hum.py`, wired into `scripts/record_hums.py` (loopback only). Run: `uv run python scripts/record_hums.py`.
+- Each take is ranked by frozen-v1 (candidate A) against the 150-song demo set; the page shows the true song's rank and the winner, and for rank > 1 a report: evidence checks, most likely causes ranked by evidence, and four single-change "rescues" (diagnostic only).
+- Every judged take is appended to `data/demo_hums/results.csv`; `python scripts/diagnose_hum.py reliability` writes the per-song table (`data/demo_hums/reliability.csv`). The earlier takes were added with `backfill`: 30 rows, 26 songs; 2 takes are undecodable and have no row.
+- **Check limits are guesses** fixed before looking at takes, not fitted or validated. Cause order uses the 2026-11-29 AUCs (5 vs 15 hums). The causes are hints, not findings.
+- **Finding: ranks depend on CREPE's random dither.** Same seed gives the same pitch track; another seed shifts f0 by a few Hz. The same 30 takes under seeds 0-4 (`python scripts/diagnose_hum.py seeds 5`):
+
+| seed | Top-1 | Top-5 | Top-10 | MRR |
+|---|---|---|---|---|
+| 0 | 3/30 | 7/30 | 9/30 | 0.163 |
+| 1 | 4/30 | 6/30 | 9/30 | 0.181 |
+| 2 | 4/30 | 6/30 | 8/30 | 0.184 |
+| 3 | 4/30 | 7/30 | 9/30 | 0.182 |
+| 4 | 4/30 | 6/30 | 8/30 | 0.174 |
+
+  26/30 takes changed rank across the seeds (max - min: median 5.5, largest 40 places; largest among takes that reached the top 10: 11). The tool uses seed 0. The earlier own-hum runs and the service do not seed, so their per-take ranks are single draws: 20 of the 30 stored `demo_eval` ranks differ from the seed-0 ranks.
+- Consequence for the rescues: they are also one draw each. A rescue that moves a take by a few places is within this noise and is weak evidence; it has not been repeated over seeds.
+- `eval.py` not re-run: contour, DTW, voicing threshold and ranking code are unchanged. 105 tests pass (`tests/test_diagnose_hum.py`, including one that reproduces a stored rank from a local take). Page: script syntax checked, panel rendered in headless Chrome from a stored report, server started with the command above. Not tried: a real take through the microphone in the extended page.

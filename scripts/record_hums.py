@@ -9,10 +9,14 @@ Writes only under data/demo_hums/ (gitignored, dockerignored):
                    voiced_share (0..1, null if the take could not be analysed). Takes recorded
                    before 2026-12-01 have no style or voiced_share.
 
-Each saved take is analysed with the service's decoder and CREPE-tiny, only to show its voiced share.
+Each saved take is judged by the frozen matcher (scripts/diagnose_hum.py): the rank of the true
+song and the winner are shown on the page, the row is appended to data/demo_hums/results.csv,
+and a rank above 1 gets a diagnosis report on the page. The manifest also keeps the voiced share.
+Judging is diagnostic only and never changes matching.
 
 The counter only counts manifest lines whose file still exists, so a bad take is
-removed by deleting its audio file.
+removed by deleting its audio file. Takes removed this way stay in results.csv (run
+`python scripts/diagnose_hum.py reliability` after deleting, or delete their row).
 """
 from __future__ import annotations
 
@@ -26,7 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from humtosong.service import feedback
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:   # so this file also works when loaded by path (tests)
+    sys.path.insert(0, str(HERE))
+
+import diagnose_hum  # noqa: E402
+from humtosong.service import feedback  # noqa: E402
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 PARTS = ("chorus", "verse", "other")
@@ -38,11 +47,13 @@ MAX_BYTES = 10 * 1024 * 1024
 class Store:
     """Song list and recordings under one data directory. `data` is only changed by tests."""
 
-    def __init__(self, data: Path = DATA, analyze=None):
+    def __init__(self, data: Path = DATA, analyze=None, judge=None):
         self.analyze = analyze   # audio bytes -> voiced share; None = do not analyse
+        self.judge = judge       # (audio bytes, song id) -> (flat result, report); None = do not judge
         self.data = data.resolve()
         self.out = self.data / "demo_hums"
         self.manifest = self.out / "manifest.jsonl"
+        self.results = self.out / "results.csv"
         man = json.loads((self.data / "demo_private" / "manifest.json").read_text(encoding="utf-8"))
         self.songs = {s["id"]: {"id": s["id"], "artist": s["artist"], "title": s["title"]} for s in man["songs"]}
         bad = [i for i in self.songs if not re.fullmatch(r"[A-Za-z0-9_-]+", i)]
@@ -86,6 +97,14 @@ class Store:
             print(f"warning: could not analyse the take: {e}", file=sys.stderr)
             return None
 
+    def _judged(self, audio: bytes, song_id: str) -> tuple[dict, dict | None]:
+        """The matcher's verdict on the take. Like _share, a failure is logged and never loses the take."""
+        try:
+            return self.judge(audio, song_id)
+        except Exception as e:
+            print(f"warning: could not judge the take: {e}", file=sys.stderr)
+            return {"judge_error": str(e)[:200]}, None
+
     def save(self, song_id: str, part: str, style: str, mime: str, audio: bytes) -> dict:
         """The file name is built from whitelisted values only; nothing from the client is used as a path."""
         if song_id not in self.songs:
@@ -109,24 +128,19 @@ class Store:
                 f.write(audio)
             row = {"file": name, "song_id": song_id, "artist": song["artist"], "title": song["title"],
                    "date": now.isoformat(timespec="seconds"), "part": part, "style": style,
-                   "voiced_share": self._share(audio)}
+                   "voiced_share": None if self.judge else self._share(audio)}
+            report = None
+            if self.judge is not None:
+                flat, report = self._judged(audio, song_id)
+                row.update(flat)
             with open(self.manifest, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        return row
-
-
-def service_analyzer():
-    """The voiced share exactly as the demo service computes it (same decoder, CREPE-tiny)."""
-    from humtosong import pitch
-    from humtosong.service.engine import Engine
-    from humtosong.service.settings import Settings
-
-    decoder = Engine(Settings.from_env())
-
-    def analyze(audio: bytes) -> float:
-        return feedback.voiced_share(*pitch.extract(decoder.decode(audio), "tiny"))
-
-    return analyze
+            if self.judge is not None and "judge_error" not in row:
+                try:
+                    diagnose_hum.append_result(self.results, row, report)
+                except OSError as e:
+                    print(f"warning: could not write {self.results}: {e}", file=sys.stderr)
+        return {**row, "report": report}   # the report goes to the page, not into the manifest
 
 
 # pickMime() and the getUserMedia constraints are copied from the demo page
@@ -151,6 +165,14 @@ button{font:inherit;cursor:pointer}
 fieldset{border:0;padding:0;margin:0;display:flex;gap:12px}
 #status{color:var(--mut);min-height:1.5em;margin-top:6px}
 #err{color:var(--rec)}
+#verdict{margin:8px 0;font-weight:600}
+#verdict .big{font-size:1.05rem}
+#verdict .mut{color:var(--mut);font-weight:400}
+.diag{font-weight:400;border-top:1px solid var(--line);margin-top:8px;padding-top:4px}
+.diag h3{font-size:.95rem;margin:12px 0 4px}
+.diag ol{padding-left:20px;margin:0}
+.diag li{margin-bottom:4px;overflow-wrap:anywhere}
+.diag[hidden]{display:none}
 #filter{width:100%;font:inherit;padding:10px 14px;margin:12px 0;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:10px}
 ul{list-style:none;padding:0;margin:0}
 li button{display:flex;justify-content:space-between;gap:12px;width:100%;text-align:left;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin-bottom:6px}
@@ -177,6 +199,7 @@ li button.on{background:var(--sel);border-color:var(--acc)}
   <div id="status" aria-live="polite"></div>
   <div id="err" role="alert"></div>
 </header>
+<div id="verdict" aria-live="polite"></div>
 <input id="filter" type="search" placeholder="Search artist or title" aria-label="Search songs" autocomplete="off">
 <ul id="takes" aria-label="Takes this session"></ul>
 <ul id="list"></ul>
@@ -276,6 +299,66 @@ function stop() {
   $("btn").textContent = "Record";
   controls();
 }
+// Verdict from the matcher. Everything is written with textContent: report text is never parsed as HTML.
+function rankText(r) {
+  if (!r) return "not ranked";
+  if (r.no_pitch) return "no pitch";
+  return "rank " + r.rank;
+}
+function section(title, items, empty) {
+  const wrap = document.createElement("div"), h = document.createElement("h3"), ol = document.createElement("ol");
+  h.textContent = title;
+  wrap.append(h, ol);
+  if (!items.length) {
+    const li = document.createElement("li");
+    li.textContent = empty;
+    ol.append(li);
+  }
+  for (const text of items) {
+    const li = document.createElement("li");
+    li.textContent = text;
+    ol.append(li);
+  }
+  return wrap;
+}
+function verdict(saved) {
+  const box = $("verdict");
+  box.textContent = "";
+  const r = saved.report;
+  if (!r) {
+    if (saved.judge_error) box.textContent = "Not ranked: " + saved.judge_error;
+    return;
+  }
+  if (r.no_pitch) {
+    box.textContent = "No pitch found in this take, so the true song was not ranked.";
+    return;
+  }
+  const top = document.createElement("div");
+  top.className = "big";
+  top.textContent = r.found ? "Found: the true song is at rank 1."
+    : "True song at rank " + r.rank + ". Winner: " + r.winner.label + ".";
+  box.append(top);
+  if (r.found) return;
+  const det = document.createElement("div"), btn = document.createElement("button");
+  det.className = "diag";
+  det.hidden = true;
+  btn.type = "button";
+  btn.textContent = "Show diagnosis";
+  btn.onclick = () => {
+    det.hidden = !det.hidden;
+    btn.textContent = det.hidden ? "Show diagnosis" : "Hide diagnosis";
+  };
+  det.append(
+    section("Most likely causes, ranked by evidence", r.causes.map(c => c.text), "None of the measured checks is outside its limit."),
+    section("Evidence checks", r.checks.map(c => (c.flag ? "[flag] " : "") + c.name + ": " + c.value + ". " + c.text), ""),
+    section("What would have rescued it (diagnostic only, one change at a time)",
+      r.rescues.map(x => x.name + ": rank " + (x.rank === null ? "none" : x.rank) + " (" + x.effect + ")"), ""));
+  const note = document.createElement("p");
+  note.className = "mut";
+  note.textContent = r.note;
+  det.append(note);
+  box.append(btn, det);
+}
 async function save(song, which, how) {
   $("status").textContent = "Saving...";
   const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
@@ -286,8 +369,10 @@ async function save(song, which, how) {
     const v = j.saved.voiced_share;
     const voiced = v === null ? "voiced share unavailable" : "voiced " + Math.round(100 * v) + "%";
     $("status").textContent = "Saved, " + voiced + "." + (j.tip ? " " + j.tip : "");
+    verdict(j.saved);
+    window.scrollTo(0, 0);   // the verdict is just under the header, not inside it (it can be long)
     const li = document.createElement("li");
-    li.textContent = name(song) + " · " + which + " · " + how + " · " + voiced;
+    li.textContent = name(song) + " · " + which + " · " + how + " · " + voiced + " · " + rankText(j.saved.report);
     $("takes").prepend(li);
   } catch (e) {
     $("status").textContent = "";
@@ -375,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8766)
     a = ap.parse_args(argv)
     try:
-        store = Store(analyze=service_analyzer())
+        bench = diagnose_hum.Diagnoser()   # loads the demo reference set and the decoder once
+        store = Store(judge=bench.take)
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot start: {e}")
         return 1
