@@ -1,11 +1,15 @@
 """Local recording tool for the own-voice test set. Loopback only, never part of the service.
 
-  python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
+  uv run python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
 
 Reads the song list from data/demo_private/manifest.json (only id, artist, title).
 Writes only under data/demo_hums/ (gitignored, dockerignored):
   <song_id>__<YYYYmmdd-HHMMSS-ffffff>__<part>.<webm|ogg|mp4>   the browser recording, as received
-  manifest.jsonl   one JSON line per recording: file, song_id, artist, title, date, part
+  manifest.jsonl   one JSON line per recording: file, song_id, artist, title, date, part, style,
+                   voiced_share (0..1, null if the take could not be analysed). Takes recorded
+                   before 2026-12-01 have no style or voiced_share.
+
+Each saved take is analysed with the service's decoder and CREPE-tiny, only to show its voiced share.
 
 The counter only counts manifest lines whose file still exists, so a bad take is
 removed by deleting its audio file.
@@ -22,8 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from humtosong.service import feedback
+
 DATA = Path(__file__).resolve().parents[1] / "data"
 PARTS = ("chorus", "verse", "other")
+STYLES = ("hum", "la", "na")
 EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4"}   # what the demo recorder can produce
 MAX_BYTES = 10 * 1024 * 1024
 
@@ -31,7 +38,8 @@ MAX_BYTES = 10 * 1024 * 1024
 class Store:
     """Song list and recordings under one data directory. `data` is only changed by tests."""
 
-    def __init__(self, data: Path = DATA):
+    def __init__(self, data: Path = DATA, analyze=None):
+        self.analyze = analyze   # audio bytes -> voiced share; None = do not analyse
         self.data = data.resolve()
         self.out = self.data / "demo_hums"
         self.manifest = self.out / "manifest.jsonl"
@@ -68,12 +76,24 @@ class Store:
             per_song[r["song_id"]] = per_song.get(r["song_id"], 0) + 1
         return {"hums": sum(per_song.values()), "songs_hummed": len(per_song), "per_song": per_song}
 
-    def save(self, song_id: str, part: str, mime: str, audio: bytes) -> dict:
+    def _share(self, audio: bytes) -> float | None:
+        """Analysis is informational: a failure must never lose or block a take."""
+        if self.analyze is None:
+            return None
+        try:
+            return round(self.analyze(audio), 3)
+        except Exception as e:
+            print(f"warning: could not analyse the take: {e}", file=sys.stderr)
+            return None
+
+    def save(self, song_id: str, part: str, style: str, mime: str, audio: bytes) -> dict:
         """The file name is built from whitelisted values only; nothing from the client is used as a path."""
         if song_id not in self.songs:
             raise ValueError("unknown song id")
         if part not in PARTS:
             raise ValueError(f"part must be one of {', '.join(PARTS)}")
+        if style not in STYLES:
+            raise ValueError(f"style must be one of {', '.join(STYLES)}")
         ext = EXT.get(mime.split(";")[0].strip().lower())
         if ext is None:
             raise ValueError(f"unsupported audio type {mime!r}")
@@ -88,10 +108,25 @@ class Store:
             with open(self.out / name, "xb") as f:      # never overwrites an earlier take
                 f.write(audio)
             row = {"file": name, "song_id": song_id, "artist": song["artist"], "title": song["title"],
-                   "date": now.isoformat(timespec="seconds"), "part": part}
+                   "date": now.isoformat(timespec="seconds"), "part": part, "style": style,
+                   "voiced_share": self._share(audio)}
             with open(self.manifest, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
+
+
+def service_analyzer():
+    """The voiced share exactly as the demo service computes it (same decoder, CREPE-tiny)."""
+    from humtosong import pitch
+    from humtosong.service.engine import Engine
+    from humtosong.service.settings import Settings
+
+    decoder = Engine(Settings.from_env())
+
+    def analyze(audio: bytes) -> float:
+        return feedback.voiced_share(*pitch.extract(decoder.decode(audio), "tiny"))
+
+    return analyze
 
 
 # pickMime() and the getUserMedia constraints are copied from the demo page
@@ -120,6 +155,7 @@ fieldset{border:0;padding:0;margin:0;display:flex;gap:12px}
 ul{list-style:none;padding:0;margin:0}
 li button{display:flex;justify-content:space-between;gap:12px;width:100%;text-align:left;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin-bottom:6px}
 li button.on{background:var(--sel);border-color:var(--acc)}
+#takes{color:var(--mut);font-size:.9rem}
 .n{color:var(--mut);white-space:nowrap;font-variant-numeric:tabular-nums}
 </style></head><body><main>
 <header>
@@ -131,12 +167,18 @@ li button.on{background:var(--sel);border-color:var(--acc)}
       <label><input type="radio" name="part" value="verse"> verse</label>
       <label><input type="radio" name="part" value="other"> other</label>
     </fieldset>
+    <fieldset id="styles" aria-label="How you sing it">
+      <label><input type="radio" name="style" value="hum"> hum</label>
+      <label><input type="radio" name="style" value="la"> la</label>
+      <label><input type="radio" name="style" value="na"> na</label>
+    </fieldset>
     <button id="btn" disabled>Record</button>
   </div>
   <div id="status" aria-live="polite"></div>
   <div id="err" role="alert"></div>
 </header>
 <input id="filter" type="search" placeholder="Search artist or title" aria-label="Search songs" autocomplete="off">
+<ul id="takes" aria-label="Takes this session"></ul>
 <ul id="list"></ul>
 </main>
 <script>
@@ -149,13 +191,15 @@ function pickMime() {
   return c.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
 }
 const part = () => { const r = document.querySelector("input[name=part]:checked"); return r ? r.value : null; };
+const style = () => { const r = document.querySelector("input[name=style]:checked"); return r ? r.value : null; };
 const name = s => s.artist + " - " + s.title;
 const recording = () => recorder && recorder.state === "recording";
 
 // song and part are locked from the click until the take is saved, so it cannot be mislabelled
 function controls() {
-  $("btn").disabled = !recording() && (busy || !selected || !part());
+  $("btn").disabled = !recording() && (busy || !selected || !part() || !style());
   $("parts").disabled = busy;
+  $("styles").disabled = busy;
   document.querySelectorAll("#list button").forEach(b => b.disabled = busy);
 }
 function render() {
@@ -180,7 +224,7 @@ function select(s) {
   if (!selected || selected.id !== s.id) document.querySelectorAll("input[name=part]").forEach(r => r.checked = false);
   selected = s;
   $("picked").textContent = "Selected: " + name(s);
-  $("status").textContent = "Choose the part, then record.";
+  $("status").textContent = "Choose the part and style, then record.";
   $("err").textContent = "";
   render();
 }
@@ -198,14 +242,14 @@ async function api(url, options) {
 async function start() {
   $("err").textContent = "";
   busy = true; controls();
-  const song = selected, which = part();
+  const song = selected, which = part(), how = style();
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     const mime = pickMime();
     recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     chunks = [];
     recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-    recorder.onstop = () => save(song, which);
+    recorder.onstop = () => save(song, which, how);
     recorder.start();
   } catch (e) {
     if (stream) stream.getTracks().forEach(t => t.stop());
@@ -232,14 +276,19 @@ function stop() {
   $("btn").textContent = "Record";
   controls();
 }
-async function save(song, which) {
+async function save(song, which, how) {
   $("status").textContent = "Saving...";
   const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
   try {
-    const j = await api("/api/hums?" + new URLSearchParams({ song_id: song.id, part: which }),
+    const j = await api("/api/hums?" + new URLSearchParams({ song_id: song.id, part: which, style: how }),
       { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
     showState(j);
-    $("status").textContent = "Saved " + j.saved.file;
+    const v = j.saved.voiced_share;
+    const voiced = v === null ? "voiced share unavailable" : "voiced " + Math.round(100 * v) + "%";
+    $("status").textContent = "Saved, " + voiced + "." + (j.tip ? " " + j.tip : "");
+    const li = document.createElement("li");
+    li.textContent = name(song) + " · " + which + " · " + how + " · " + voiced;
+    $("takes").prepend(li);
   } catch (e) {
     $("status").textContent = "";
     $("err").textContent = "NOT saved: " + e.message;
@@ -250,6 +299,7 @@ async function save(song, which) {
 $("btn").onclick = () => recording() ? stop() : start();
 $("filter").oninput = render;
 $("parts").onchange = controls;
+$("styles").onchange = controls;
 Promise.all([api("/api/songs"), api("/api/state")])
   .then(([s, st]) => { songs = s.songs; showState(st); render(); })
   .catch(e => { $("err").textContent = "Could not load: " + e.message; });
@@ -309,11 +359,13 @@ def make_server(store: Store, port: int) -> ThreadingHTTPServer:
             try:
                 if len(audio) != n:
                     raise ValueError("upload was cut off")
-                row = store.save(q.get("song_id", [""])[0], q.get("part", [""])[0],
+                row = store.save(q.get("song_id", [""])[0], q.get("part", [""])[0], q.get("style", [""])[0],
                                  self.headers.get("Content-Type", ""), audio)
             except (ValueError, OSError) as e:
                 return self._json(400, {"error": str(e)})
-            self._json(200, {"saved": row, **store.state()})
+            share = row["voiced_share"]
+            tip = None if share is None else feedback.voicing_tip(share)
+            self._json(200, {"saved": row, "tip": tip, **store.state()})
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)   # loopback only
 
@@ -323,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8766)
     a = ap.parse_args(argv)
     try:
-        store = Store()
+        store = Store(analyze=service_analyzer())
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot start: {e}")
         return 1

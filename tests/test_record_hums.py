@@ -30,25 +30,28 @@ def store(tmp_path):
 
 
 def test_save_writes_file_manifest_and_counter(store):
-    a = store.save(SID, "chorus", "audio/webm;codecs=opus", b"one")
-    b = store.save(SID, "verse", "audio/webm", b"two")
+    a = store.save(SID, "chorus", "hum", "audio/webm;codecs=opus", b"one")
+    b = store.save(SID, "verse", "la", "audio/webm", b"two")
     assert a["file"] != b["file"] and a["file"].startswith(SID + "__") and a["file"].endswith("__chorus.webm")
     assert (store.out / a["file"]).read_bytes() == b"one"
     lines = [json.loads(x) for x in store.manifest.read_text(encoding="utf-8").splitlines()]
     assert [(r["song_id"], r["part"]) for r in lines] == [(SID, "chorus"), (SID, "verse")]
+    assert [(r["style"], r["voiced_share"]) for r in lines] == [("hum", None), ("la", None)]
     assert re.match(r"\d{4}-\d\d-\d\dT", lines[0]["date"])
     assert store.state() == {"hums": 2, "songs_hummed": 1, "per_song": {SID: 2}}
-    store.save("L0002_0001", "other", "audio/mp4", b"three")
+    store.save("L0002_0001", "other", "na", "audio/mp4", b"three")
     assert (store.state()["hums"], store.state()["songs_hummed"]) == (3, 2)
     (store.out / a["file"]).unlink()                      # deleting a bad take lowers the count
     assert store.state()["hums"] == 2
 
 
 @pytest.mark.parametrize("args", [
-    ("../../evil", "chorus", "audio/webm", b"x"),
-    (SID, "../../evil", "audio/webm", b"x"),
-    (SID, "chorus", "text/html", b"x"),
-    (SID, "chorus", "audio/webm", b""),
+    ("../../evil", "chorus", "hum", "audio/webm", b"x"),
+    (SID, "../../evil", "hum", "audio/webm", b"x"),
+    (SID, "chorus", "whistle", "audio/webm", b"x"),
+    (SID, "chorus", "", "audio/webm", b"x"),
+    (SID, "chorus", "hum", "text/html", b"x"),
+    (SID, "chorus", "hum", "audio/webm", b""),
 ])
 def test_save_rejects_bad_input_and_writes_nothing(store, args):
     with pytest.raises(ValueError):
@@ -66,7 +69,7 @@ def test_refuses_output_folder_linked_outside_data(store, tmp_path):
         if r.returncode:
             pytest.skip("cannot create a link on this machine")
     with pytest.raises(ValueError, match="outside"):
-        store.save(SID, "chorus", "audio/webm", b"x")
+        store.save(SID, "chorus", "hum", "audio/webm", b"x")
     assert not list(outside.iterdir())
 
 
@@ -86,14 +89,19 @@ def test_http_round_trip_and_origin_checks(store):
     try:
         status, body = call("/api/songs")
         assert status == 200 and len(json.loads(body)["songs"]) == 2 and b"secret" not in body
-        url = f"/api/hums?song_id={SID}&part=chorus"
+        url = f"/api/hums?song_id={SID}&part=chorus&style=la"
         webm = {"Content-Type": "audio/webm"}
         assert call(url, b"x", Origin="http://example.com", **webm)[0] == 403
         assert call(url, b"x", Host="example.com", **webm)[0] == 403
-        assert call("/api/hums?song_id=nope&part=chorus", b"x", **webm)[0] == 400
+        assert call("/api/hums?song_id=nope&part=chorus&style=la", b"x", **webm)[0] == 400
         assert not store.out.exists()
         status, body = call(url, b"x", Origin=base, **webm)
         assert status == 200 and json.loads(body)["hums"] == 1
+        assert json.loads(body)["saved"]["style"] == "la" and json.loads(body)["tip"] is None
+        store.analyze = lambda audio: 0.4                  # a mostly unvoiced take: saved, with a tip
+        status, body = call(url, b"x", Origin=base, **webm)
+        j = json.loads(body)
+        assert status == 200 and j["hums"] == 2 and j["saved"]["voiced_share"] == 0.4 and "'la'" in j["tip"]
         assert call("/../data/demo_private/manifest.json")[0] == 404
     finally:
         srv.shutdown()
@@ -104,6 +112,16 @@ def test_recorder_matches_the_demo_page():
     demo = (ROOT / "src/humtosong/service/static/index.html").read_text(encoding="utf-8")
     for pattern in (r"function pickMime\(\) \{.*?\n\}", r"getUserMedia\(\{ audio: .*?\}\)", r"const SECONDS = \d+;"):
         assert re.search(pattern, demo, re.S)[0] == re.search(pattern, rh.PAGE, re.S)[0]
+
+
+def test_failing_analysis_still_saves_the_take(store):
+    def broken(audio):
+        raise RuntimeError("decoder exploded")
+
+    store.analyze = broken
+    row = store.save(SID, "chorus", "hum", "audio/webm", b"x")
+    assert row["voiced_share"] is None and (store.out / row["file"]).read_bytes() == b"x"
+    assert store.state()["hums"] == 1
 
 
 @pytest.mark.skipif(shutil.which("git") is None or not (ROOT / ".git").exists(), reason="not a git checkout")
