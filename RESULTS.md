@@ -381,3 +381,21 @@ Code: `scripts/diagnose_hum.py`, wired into `scripts/record_hums.py` (loopback o
   26/30 takes changed rank across the seeds (max - min: median 5.5, largest 40 places; largest among takes that reached the top 10: 11). The tool uses seed 0. The earlier own-hum runs and the service do not seed, so their per-take ranks are single draws: 20 of the 30 stored `demo_eval` ranks differ from the seed-0 ranks.
 - Consequence for the rescues: they are also one draw each. A rescue that moves a take by a few places is within this noise and is weak evidence; it has not been repeated over seeds.
 - `eval.py` not re-run: contour, DTW, voicing threshold and ranking code are unchanged. 105 tests pass (`tests/test_diagnose_hum.py`, including one that reproduces a stored rank from a local take). Page: script syntax checked, panel rendered in headless Chrome from a stored report, server started with the command above. Not tried: a real take through the microphone in the extended page.
+
+## 2026-12-01 Segment references: tooling and protocol, written BEFORE any selection, hum or score
+Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
+
+**Tooling**
+- Selection page (`python -I scripts/demo_private.py serve`, `/segments`; `scripts/segment_select.py`): full-length melody preview per demo song, track correct/wrong, one 15-25 s segment, other candidate tracks from every MIDI version of the song (40+ track notes; identical melodies once). Saved to `data/private/segments.csv`.
+- `demo_private.py segments data/private/segments.csv` builds `data/demo_segments` (selected songs, cut), `data/demo_selected` (same songs, whole), `data/demo_verified` (all 150, replaced tracks swapped in) and a selection snapshot. `data/demo_private` is not modified.
+- `record_hums.py --segments`: blind (no rank, diagnosis or results.csv), separate folder `data/demo_hums_segments`, segment stored with each take.
+- `scripts/segment_eval.py check | score`.
+- Checked: 117 unit tests; the selection page and the segment recorder driven in headless Chrome (fake microphone) with saves in a scratch directory; sets built from a 3-song scratch selection with one replaced track; the evaluation run on the fake takes (no pitch, so it shows only that it runs). Not checked: a real microphone in segment mode.
+
+**Protocol (fixed now)**
+- Songs: 20-30 of the 150, chosen by the hummer; only rows marked correct that have a segment.
+- Takes: new hums of those segments, 2 per song, up to 10 s as in the live demo. The evaluation uses the first 2 decodable takes per song by date; the earlier 30 hums are not used (the segments are chosen after seeing them). A take with no pitch is a miss.
+- Sets: A = 150 whole songs; B = selected songs, whole; C = selected songs, segments. All three use the same melody track per song. If any track is replaced, A0 (the 150 as before the replacement) is reported too, so the track fix is not mixed into B or C.
+- Metrics: Top-1/5/10 and MRR (`eval.py`), mean over CREPE dither seeds 0-4, 95% bootstrap CI over songs, paired differences B-A, C-B, C-A, chance level per set. Share of takes where "Not sure" fires (margin < 0.10) and Top-1 with and without it.
+- Which set the demo uses: C if its Top-1 is above B's (equal: higher MRR), else B. A is the context for what the smaller catalogue buys.
+- Limits known in advance: B and C rank among 20-30 songs, so chance Top-10 is 33-50% and their numbers are not comparable to A as a matching improvement; one hummer; songs and segments are picked by the person who hums them, and may be replayed just before a take (recorded per take as `listened`); the 0.10 threshold was chosen on VALID with 993 references, not on catalogues this small.
