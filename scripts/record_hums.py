@@ -1,5 +1,6 @@
 """Local recording tool for the own-voice test set. Binds to loopback, never part of the service.
 With --ngrok it can also be reached through an ngrok tunnel, behind a password.
+With --public there is no host check and no password: anyone with the tunnel URL can use it.
 
   uv run python scripts/record_hums.py [--port 8766]      then open http://127.0.0.1:8766/
   uv run python scripts/record_hums.py --segments         new takes for the segment comparison
@@ -468,7 +469,8 @@ Promise.all([api("/api/songs"), api("/api/state")])
 """
 
 
-def make_server(store: Store, port: int, password: str | None = None) -> ThreadingHTTPServer:
+def make_server(store: Store, port: int, password: str | None = None,
+                public: bool = False) -> ThreadingHTTPServer:
     """password=None: localhost only. With a password: ngrok hostnames too, and every request must send it."""
     class Handler(BaseHTTPRequestHandler):
         server_version = "record-hums"
@@ -507,6 +509,8 @@ def make_server(store: Store, port: int, password: str | None = None) -> Threadi
 
         def _refused(self) -> bool:
             """Send 403 or 401 and return True when the request may not proceed."""
+            if public:
+                return False
             if not self._known_host():
                 self._json(403, {"error": "forbidden"})
             elif not self._signed_in():
@@ -582,9 +586,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ngrok", action="store_true",
                     help="also accept requests through an ngrok tunnel; every request then needs a password "
                          "(HTS_RECORD_PASSWORD, or a random one printed at start)")
+    ap.add_argument("--public", action="store_true", help="no host check and no password (any tunnel)")
     a = ap.parse_args(argv)
     password = None
-    if a.ngrok:
+    if a.ngrok and not a.public:
         password = os.environ.get("HTS_RECORD_PASSWORD") or secrets.token_urlsafe(9)
         if len(password) < 8:
             print("cannot start: HTS_RECORD_PASSWORD must be at least 8 characters")
@@ -598,7 +603,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot start: {e}")
         return 1
-    srv = make_server(store, a.port, password)
+    srv = make_server(store, a.port, password, a.public)
+    if a.public:
+        print(f"PUBLIC, no protection: run `ngrok http {a.port}`; anyone with that URL can use this page")
     print(f"http://127.0.0.1:{a.port}/   (Ctrl+C to stop; {len(store.songs)} songs, saving to {store.out})")
     if password:
         print(f"ngrok mode: run `ngrok http {a.port}` in another terminal. User name: anything. Password: {password}")

@@ -18,6 +18,7 @@ Steps (run with an isolated interpreter, since the archive is untrusted data):
 
 `serve` also has the segment selection page at http://127.0.0.1:8765/segments
 (scripts/segment_select.py), which writes data/private/segments.csv.
+`serve --public` accepts any host name (ngrok); anyone with the tunnel URL can then use it.
 
 Checking and trimming the finished set:
   python -I scripts/demo_private.py full-previews --ids L0001_0001 L0002_0001   # or --all
@@ -448,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _host_ok(self) -> bool:  # refuse DNS-rebinding style requests
-        return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
+        return self.server.public or self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
 
     def do_GET(self):
         if not self._host_ok():
@@ -469,7 +470,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
-        origin_ok = self.headers.get("Origin") in (None, f"http://{self.headers.get('Host', '')}")
+        origin_ok = self.server.public or self.headers.get("Origin") in (None, f"http://{self.headers.get('Host', '')}")
         if not self._host_ok() or not origin_ok or self.path not in ("/api/ticked", "/api/selection") \
                 or self.headers.get("Content-Type") != "application/json":
             return self._send(403, b"forbidden", "text/plain")
@@ -490,8 +491,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, b"{}", "application/json")
 
 
-def make_server(port: int) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)   # loopback only
+def make_server(port: int, public: bool = False) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)   # binds to loopback; a tunnel connects locally
+    srv.public = public
     srv.segments = segment_select()
     srv.selector = srv.segments.Selector(sys.modules[__name__]) if CANDIDATES.is_file() else None
     return srv
@@ -501,7 +503,9 @@ def cmd_serve(a) -> int:
     if not (LISTEN / "index.html").is_file():
         print("run `select` first")
         return 1
-    srv = make_server(a.port)
+    srv = make_server(a.port, a.public)
+    if a.public:
+        print("PUBLIC, no protection: anyone with the tunnel URL can use this page")
     print(f"http://127.0.0.1:{a.port}/            tick songs (saved to {TICKED})")
     print(f"http://127.0.0.1:{a.port}/segments    pick songs and segments (saved to {SEGMENTS})")
     print("Ctrl+C to stop")
@@ -784,6 +788,7 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_select)
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--public", action="store_true", help="accept any host name (ngrok); no protection")
     s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("finalize")
     s.add_argument("--ticked", type=Path, default=TICKED)

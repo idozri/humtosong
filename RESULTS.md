@@ -404,3 +404,4 @@ Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
 - `scripts/record_hums.py --ngrok` accepts ngrok hostnames besides localhost; every request then needs a password (HTTP Basic; `HTS_RECORD_PASSWORD` or random per start). Without the flag behaviour is unchanged. The server still binds to 127.0.0.1.
 - This relaxes the earlier "local only" rule, at the author's request: the song list, results and (with `--segments`) reference audio are reachable by anyone who has the link and the password.
 - `eval.py` not re-run: matching is unchanged. Checked with tests that send an ngrok Host header; not tried through a real tunnel.
+- Later the same day, at the author's request: `--public` on `record_hums.py` and on `demo_private.py serve` (selection page) drops the host check and the password. Anyone with the tunnel URL can listen to the previews and change the selection or add takes. Default behaviour unchanged; matching unchanged.

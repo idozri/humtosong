@@ -195,6 +195,13 @@ def test_ngrok_host_needs_the_flag_and_the_password(store):
         assert status(tunnel, host, "s3cret-pass", origin="https://other.ngrok-free.app", **post) == 403
         assert not store.out.exists()
         assert status(tunnel, host, "s3cret-pass", origin=f"https://{host}", **post) == 200
+        opened = rh.make_server(store, 0, public=True)       # --public: no host check, no password
+        threading.Thread(target=opened.serve_forever, daemon=True).start()
+        try:
+            assert status(opened, "any.example", origin="https://any.example", **post) == 200
+        finally:
+            opened.shutdown()
+            opened.server_close()
     finally:
         for srv in (local_only, tunnel):
             srv.shutdown()

@@ -102,6 +102,9 @@ def test_http_routes_and_origin_check(lib):
             post(body(lib, status="correct"), {"Origin": "http://evil.example"})
         assert e.value.code == 403
         assert dp.read_selection(dp.SEGMENTS)[SID]["status"] == "wrong"
+        srv.public = True                                    # --public: a tunnel host is accepted
+        tunnel = {"Origin": "https://x.ngrok-free.app", "Host": "x.ngrok-free.app"}
+        assert post(body(lib, status="correct"), tunnel)["saved"][SID]["status"] == "correct"
     finally:
         srv.shutdown()
         srv.server_close()
