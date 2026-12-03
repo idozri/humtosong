@@ -410,3 +410,33 @@ Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
 - 23 songs selected; 2 use a replaced melody track; none left marked wrong or without a segment. Segment length 15.7-25.0 s (median 21.0 s). Song names are not logged.
 - Built: A = 150 songs, B = 23 whole songs, C = 23 segments, plus A0 (the 150 before the two replacements). `segment_eval.py check` loads them consistently; 0 of 46 takes recorded.
 - Chance Top-1/5/10: 23 songs 4.3% / 21.7% / 43.5%; 150 songs 0.7% / 3.3% / 6.7%.
+
+## 2026-12-03 Segment references on new hums: chosen segments beat whole songs (frozen-v1, TEST not read)
+- 46 takes of the 23 selected songs (2 each), recorded 2026-12-03, one hummer; all decodable, none ignored, none with no pitch. 34 labelled chorus, 12 verse; all style "na"; the segment was not played just before any take (`listened` 0/46). Recording device is not stored in the manifest.
+- Protocol as written on 2026-12-01: `segment_eval.py score`, CREPE dither seeds 0-4 (mean), 95% bootstrap CI over songs. Details in `data/results/segment_eval.json`.
+
+| set | refs | Top-1 | Top-5 | Top-10 | MRR | Top-1 across seeds | chance Top-1 / 5 / 10 |
+|---|---|---|---|---|---|---|---|
+| A0 | 150 whole, before track fixes | 0.261 [0.135, 0.391] | 0.304 [0.174, 0.435] | 0.387 [0.243, 0.535] | 0.308 [0.187, 0.431] | 0.239-0.283 | 0.7 / 3.3 / 6.7% |
+| A | 150 whole | 0.257 [0.130, 0.387] | 0.322 [0.187, 0.457] | 0.400 [0.257, 0.548] | 0.303 [0.181, 0.427] | 0.239-0.261 | 0.7 / 3.3 / 6.7% |
+| B | 23 whole | 0.322 [0.187, 0.457] | 0.683 [0.539, 0.813] | 0.757 [0.609, 0.887] | 0.478 [0.362, 0.598] | 0.304-0.326 | 4.3 / 21.7 / 43.5% |
+| C | 23 segments | 0.557 [0.417, 0.696] | 0.826 [0.717, 0.935] | 0.887 [0.778, 0.978] | 0.672 [0.560, 0.785] | 0.543-0.587 | 4.3 / 21.7 / 43.5% |
+
+| paired | Top-1 | Top-5 | Top-10 | MRR |
+|---|---|---|---|---|
+| A-A0 | -0.004 [-0.061, +0.039] | +0.017 [-0.013, +0.065] | +0.013 [+0.000, +0.035] | -0.005 [-0.046, +0.025] |
+| B-A | +0.065 [+0.000, +0.130] | +0.361 [+0.248, +0.474] | +0.357 [+0.217, +0.504] | +0.175 [+0.125, +0.229] |
+| C-B | +0.235 [+0.091, +0.391] | +0.143 [+0.030, +0.278] | +0.130 [+0.022, +0.265] | +0.194 [+0.089, +0.311] |
+| C-A | +0.300 [+0.157, +0.452] | +0.504 [+0.357, +0.657] | +0.487 [+0.326, +0.643] | +0.369 [+0.250, +0.500] |
+
+| "Not sure" (margin < 0.10) | fires [95% CI] | Top-1 when it fires | Top-1 when it does not |
+|---|---|---|---|
+| A0 | 89% [80, 97] | 22% | 58% |
+| A | 89% [80, 97] | 20% | 68% |
+| B | 72% [57, 85] | 18% | 68% |
+| C | 57% [43, 71] | 39% | 79% |
+
+- **Winner by the fixed rule: C** (`HTS_REFERENCE_DIR=data/demo_segments`).
+- Reading: cutting each reference to the chosen segment raises Top-1 over the same songs whole, and the CI excludes 0. Shrinking the catalogue alone (B-A) mostly helps Top-5/10, where chance rises too; its Top-1 gain is not established. The two replaced tracks show no measurable effect.
+- Post hoc (not part of the protocol), C: of 23 songs, 6 are Top-1 on both takes in all seeds, 4 in none. Per-song results are not used to drop songs here; any set trimmed on these hums would need new hums to be measured.
+- Limits: one hummer; 23 songs picked and cut by the person humming them; the number describes humming a chosen segment of a known 23-song list, not finding a song in a catalogue; "Not sure" still fires on most takes and 21 of 98 answers it let through were wrong.
