@@ -412,7 +412,7 @@ Matching (frozen-v1) is unchanged; TEST not read. **No accuracy numbers yet.**
 - Chance Top-1/5/10: 23 songs 4.3% / 21.7% / 43.5%; 150 songs 0.7% / 3.3% / 6.7%.
 
 ## 2026-12-03 Segment references on new hums: chosen segments beat whole songs (frozen-v1, TEST not read)
-- 46 takes of the 23 selected songs (2 each), recorded 2026-12-03, one hummer; all decodable, none ignored, none with no pitch. 34 labelled chorus, 12 verse; all style "na"; the segment was not played just before any take (`listened` 0/46). Recording device is not stored in the manifest.
+- 46 takes of the 23 selected songs (2 each), recorded 2026-12-03, one hummer; all decodable, none ignored, none with no pitch. 34 labelled chorus, 12 verse; all style "na"; the segment was not played just before any take (`listened` 0/46). Recorded on the author's phone (stated by the author; the manifest does not store the device).
 - Protocol as written on 2026-12-01: `segment_eval.py score`, CREPE dither seeds 0-4 (mean), 95% bootstrap CI over songs. Details in `data/results/segment_eval.json`.
 
 | set | refs | Top-1 | Top-5 | Top-10 | MRR | Top-1 across seeds | chance Top-1 / 5 / 10 |
